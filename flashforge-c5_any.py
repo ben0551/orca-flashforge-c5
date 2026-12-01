@@ -969,14 +969,28 @@ def normalize_detail(d):
             return 0.0
         return v
 
+    # The Creator 5 firmware exposes the tool head in use as the nozzle whose
+    # target temperature is set (any value > 0); the rest of the array holds
+    # the other heads' current readings, and -100/-200 mean "no change".  When
+    # nothing is targeting a head (idle machine) there is no active nozzle.
+    active_nozzle_id = 0
     temps = d.get("nozzleTemps") or []
     targets = d.get("nozzleTargetTemps") or []
     if not temps and _pick(d, "nozzleTemp") is not None:
         temps = [_pick(d, "nozzleTemp")]
         targets = [_pick(d, "nozzleTargetTemp")]
-    nozzles = [{"id": i + 1, "temp": _num(t, 0.0),
-                "target": _num(targets[i] if i < len(targets) else 0, 0.0)}
-               for i, t in enumerate(temps)]
+    nozzles = []
+    for i, t in enumerate(temps):
+        target = targets[i] if i < len(targets) else 0
+        nozzles.append({
+            "id": i + 1,
+            "temp": _num(t, 0.0),
+            "target": _num(target, 0.0),
+            # The tool head currently being used (serviceable by the UI).
+            "active": _num(target, 0.0) > 0,
+        })
+        if _num(target, 0.0) > 0 and active_nozzle_id == 0:
+            active_nozzle_id = i + 1
 
     station = d.get("matlStationInfo") or {}
     spools = []
@@ -1010,6 +1024,7 @@ def normalize_detail(d):
         "remaining_s": remaining,
         "speed_pct": job_metric(_pick(d, "printSpeedAdjust"), high=400),
         "nozzles": nozzles,
+        "active_nozzle": active_nozzle_id,
         "bed": _num(_pick(d, "platTemp", "platformTemp"), 0.0),
         "bed_target": _num(_pick(d, "platTargetTemp"), 0.0),
         "chamber": _num(_pick(d, "chamberTemp"), 0.0),
@@ -1217,9 +1232,16 @@ class Runtime:
             return None
         self._temp_clock = now
         nozzles = normalized.get("nozzles") or [{}]
+        active = normalized.get("active_nozzle") or 0
+        if active and 1 <= active <= len(nozzles):
+            nozzle = nozzles[active - 1]
+        elif nozzles:
+            nozzle = nozzles[0]
+        else:
+            nozzle = {}
         self.temp_samples.append({
             "t": int(now),
-            "n": round(_num(nozzles[0].get("temp"), 0.0), 1),
+            "n": round(_num(nozzle.get("temp"), 0.0), 1),
             "b": round(_num(normalized.get("bed"), 0.0), 1),
         })
         cutoff = now - TEMP_HISTORY_S
@@ -1456,8 +1478,11 @@ PAGE = r"""
   .fbtns{display:flex;gap:6px;flex-shrink:0}
   .nozzles{display:flex;gap:8px;flex-wrap:wrap}
   .noz{background:var(--panel2);border:1px solid var(--line);border-radius:7px;padding:6px 9px;min-width:82px}
+  .noz.current{border-width:2px}
   .noz .t{font-size:11px;color:var(--dim)}
+  .noz.current .t{color:var(--accent)}
   .noz .v{font-size:14px;font-weight:600}
+  #currentNozzle{margin-top:8px;font-size:12px;font-weight:600;color:var(--accent)}
   .grid2{display:grid;grid-template-columns:130px 1fr;gap:7px 9px;align-items:center}
   /* Docked narrow, a fixed 130px label column leaves too little for the value:
      the file picker truncates to "No fi…sen" and the help text becomes a
@@ -1526,6 +1551,7 @@ PAGE = r"""
 
     <div class="card grow">
       <h3>Temperatures</h3>
+      <div id="currentNozzle"></div>
       <div class="nozzles" id="nozzles"></div>
       <div class="kv" style="margin-top:8px"><span>Bed</span><span id="tbed">—</span></div>
       <div class="kv"><span>Chamber</span><span id="tch">—</span></div>
@@ -1747,11 +1773,28 @@ PAGE = r"""
     var list = s.nozzles || [];
     for (var i = 0; i < list.length; i++) {
       var n = list[i];
-      noz += '<div class="noz"><div class="t">Tool ' + n.id + '</div><div class="v">' +
-             Math.round(n.temp) + '&deg;</div><div class="t">&rarr; ' +
-             Math.round(n.target) + '&deg;</div></div>';
+      var active = !!n.active;
+      noz += '<div class="noz' + (active ? ' current' : '') + '"><div class="t">Tool ' + n.id +
+             (active ? ' <span class="dim">(current)</span>' : '') + '</div><div class="v">' +
+             Math.round(n.temp) + '°</div><div class="t">&rarr; ' +
+             Math.round(n.target) + '°</div></div>';
     }
-    $("nozzles").innerHTML = noz || '<span class="dim small">no nozzle data</span>';
+    $("#nozzles").innerHTML = noz || '<span class="dim small">no nozzle data</span>';
+
+    var cur = $("#currentNozzle");
+    if (s.active_nozzle) {
+      var curList = s.nozzles || [];
+      var hit = null;
+      for (var j = 0; j < curList.length; j++) { if (curList[j].id === s.active_nozzle) { hit = curList[j]; break; } }
+      if (hit) {
+        cur.textContent = 'Current nozzle — Tool ' + hit.id + ' at ' + Math.round(hit.temp) + '°' +
+          (hit.target > 0 ? (' → target ' + Math.round(hit.target) + '°') : '') + '.';
+      } else {
+        cur.textContent = 'No nozzle in use.';
+      }
+    } else {
+      cur.textContent = 'Nozzle in use — none heating right now.';
+    }
     $("tbed").textContent  = Math.round(s.bed) + "° → " + Math.round(s.bed_target) + "°";
     $("tch").textContent   = Math.round(s.chamber) + "° → " + Math.round(s.chamber_target) + "°";
     $("tdoor").textContent = s.door || "—";

@@ -705,6 +705,39 @@ def main():
                   str(pruned))
 
             # ---------------------------------------------------------------
+            print("\nActive nozzle")
+            status_printing = {
+                "status": "printing", "file": "mix.gcode", "active": True,
+                "nozzleTemps": [215.0, 22.0, 22.0, 22.0],
+                "nozzleTargetTemps": [215.0, 0.0, 0.0, 0.0],
+                "matlStationInfo": {"slotCnt": 4, "currentSlot": 1, "slotInfos": []},
+                "platTemp": 60.0, "platTargetTemp": 0.0, "chamberTemp": 27.0,
+                "chamberTargetTemp": 0.0, "doorStatus": "closed",
+                "autoShutdown": "close", "autoShutdownTime": 0,
+                "remainingDiskSpace": 12.5, "ipAddr": "127.0.0.1",
+                "name": "Creator 5 Pro", "firmwareVersion": "2.0.0",
+            }
+            rt = plugin.Runtime()
+            norm = plugin.normalize_detail(status_printing)
+            check("the nozzle driving the job is flagged active",
+                  norm["active_nozzle"] == 1, str(norm["active_nozzle"]))
+            for n in norm["nozzles"]:
+                check("nozzle %d is active" % n["id"], n["active"] == (n["id"] == 1),
+                      json.dumps(n))
+            sampled = rt.sample_temps(norm, now=1000000)
+            check("the chart samples the active nozzle, not tool 1",
+                  sampled[0]["n"] == 215.0, str(sampled))
+            idle = dict(status_printing)
+            idle["status"] = "ready"
+            idle["nozzleTemps"] = [22.0, 23.0, 21.0, 24.0]
+            idle["nozzleTargetTemps"] = [0.0, 0.0, 0.0, 0.0]
+            norm_idle = plugin.normalize_detail(idle)
+            check("an idle machine has no active nozzle",
+                  norm_idle["active_nozzle"] == 0, str(norm_idle["active_nozzle"]))
+            for n in norm_idle["nozzles"]:
+                check("idle nozzle %d is not marked active" % n["id"], n["active"] is False,
+                      json.dumps(n))
+
             print("\nPrint history and notifications")
             hist = plugin.Runtime()
             t0 = 1700000000.0
