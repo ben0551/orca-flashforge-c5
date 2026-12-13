@@ -201,6 +201,40 @@ def main():
 
             check("the tab exposes its HTML", "<div id=\"wrap\">" in page.get_ui())
             check("the tab keeps its short name", page.get_name() == "FlashForge C5")
+
+            # --- the section order must outlive an OrcaSlicer restart --------
+            # The page's localStorage is not guaranteed to survive an app
+            # restart, so the order is stored in the plugin's settings and
+            # handed back with the next cfg.
+            custom_order = ["files", "setup", "job", "camera", "material",
+                            "maintenance", "chart", "history", "sending"]
+            tab.send({"type": "save_layout", "order": custom_order})
+            saved_layout = tab.latest("layout")
+            check("the tab can save its section order",
+                  saved_layout is not None
+                  and saved_layout.get("order") == custom_order,
+                  json.dumps(saved_layout)[:220])
+            check("the order is written to the durable settings",
+                  plugin.load_settings().get("section_order") == custom_order,
+                  str(plugin.load_settings().get("section_order")))
+            plugin._SETTINGS_CACHE = None
+            check("a fresh process reads the order back",
+                  plugin.load_settings().get("section_order") == custom_order,
+                  str(plugin.load_settings().get("section_order")))
+            tab.send({"type": "hello"})
+            cfg_msg = tab.latest("cfg")
+            check("the tab is handed the stored order with its config",
+                  cfg_msg is not None
+                  and cfg_msg.get("section_order") == custom_order,
+                  json.dumps(cfg_msg.get("section_order"))[:220])
+            tab.send({"type": "save_layout", "order": ["job", "not-a-section"]})
+            check("an unknown section is refused",
+                  plugin.load_settings().get("section_order") == custom_order,
+                  str(plugin.load_settings().get("section_order")))
+            tab.send({"type": "save_layout", "order": ["job", "camera"]})
+            check("a partial order is refused",
+                  plugin.load_settings().get("section_order") == custom_order,
+                  str(plugin.load_settings().get("section_order")))
             # The marketplace name is longer and descriptive; the tab is what the
             # user reads while working, so the two are deliberately different.
             plugin_text = open(os.path.join(workdir, "flashforge-c5_any.py"),

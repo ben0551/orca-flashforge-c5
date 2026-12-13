@@ -37,19 +37,50 @@ function assert(cond, msg) { if (!cond) { throw new Error(msg); } }
 // aborts the whole inline script, which is exactly the failure this catches.
 function makeEl(id) {
   return {
-    id: id, _listeners: {}, style: {}, dataset: {}, children: [], parentNode: null,
+    id: id, tagName: "div", _listeners: {}, style: {}, dataset: {}, children: [], parentNode: null,
     className: "", textContent: "", innerHTML: "", value: "", checked: true,
     disabled: false, files: null,
     addEventListener(t, fn) { (this._listeners[t] = this._listeners[t] || []).push(fn); },
-    dispatch(t) { (this._listeners[t] || []).forEach(fn => fn({ currentTarget: this })); },
+    dispatch(t, extra) {
+      (this._listeners[t] || []).forEach(fn => fn(Object.assign(
+        { currentTarget: this }, extra || {})));
+    },
+    querySelector(sel) {
+      if (sel === "h3") {
+        if (this.tagName === "h3") { return this; }
+        for (var i = 0; i < this.children.length; i++) {
+          var h = this.children[i].querySelector("h3");
+          if (h) { return h; }
+        }
+        return null;
+      }
+      if (sel === ".drag") {
+        if (String(this.className).split(/\s+/).indexOf("drag") >= 0) { return this; }
+        for (var j = 0; j < this.children.length; j++) {
+          var d = this.children[j].querySelector(".drag");
+          if (d) { return d; }
+        }
+        return null;
+      }
+      return null;
+    },
     querySelectorAll() { return []; },
-    querySelector() { return null; },
     setAttribute(k, v) { this.dataset[k] = v; },
     getAttribute(k) { return this.dataset[k]; },
     // Just enough of the element tree for the page's one reorder: the
     // connection panel moves to the top while the printer has no address.
-    appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+    appendChild(c) {
+      if (c.parentNode) {
+        const i = c.parentNode.children.indexOf(c);
+        if (i >= 0) { c.parentNode.children.splice(i, 1); }
+      }
+      this.children.push(c); c.parentNode = this; return c;
+    },
     insertBefore(c, ref) {
+      if (c.parentNode) {
+        const i = c.parentNode.children.indexOf(c);
+        if (i >= 0) { c.parentNode.children.splice(i, 1); }
+      }
       const i = ref ? this.children.indexOf(ref) : -1;
       if (i >= 0) { this.children.splice(i, 0, c); } else { this.children.push(c); }
       c.parentNode = this; return c;
@@ -88,15 +119,59 @@ if (idsPath && fs.existsSync(idsPath)) {
 const byId = {};
 IDS.forEach(id => { byId[id] = makeEl(id); });
 
-// The page reorders the setup card, so the stub needs a parent for it. This
-// mirrors the markup: header, banner, then the cards, with the connection
-// panel last — which is the placement that caused the bug.
+// The page reorders the cards, so the stub needs a parent for them and the
+// full set in markup order. The connection panel is last — the placement that
+// caused the bug — and every card carries its data-section key.
+const SECTIONS = ["job", "camera", "material", "maintenance",
+                 "chart", "history", "sending", "files", "setup"];
+const TITLES = { job: "Job", camera: "Camera", material: "Material station",
+  maintenance: "Maintenance", chart: "Temperatures — last 30 min",
+  history: "Print history", sending: "Sending a print",
+  files: "Files on the printer", setup: "Printer connection" };
 const wrap = makeEl("wrap");
 wrap.appendChild(byId["pname"]);          // stands in for #hdr
 wrap.appendChild(byId["banner"]);
-wrap.appendChild(makeEl("cardJob"));
-wrap.appendChild(makeEl("cardFiles"));
-wrap.appendChild(byId["setup"]);
+
+// The printer controls stay fixed above the movable sections.
+const printer = makeEl("printer-card");
+printer.className = "card";
+wrap.appendChild(printer);
+
+// Job and Temperatures share a row and move as one section.
+const jobRow = makeEl("row-job");
+jobRow.className = "row";
+jobRow.setAttribute("data-section", "job");
+const jobCard = makeEl("card-job-inner");
+jobCard.className = "card grow";
+const jobH = makeEl("h3-job"); jobH.tagName = "h3"; jobH.textContent = "Job";
+jobCard.appendChild(jobH);
+jobRow.appendChild(jobCard);
+const tempCard = makeEl("card-temp-inner");
+tempCard.className = "card grow";
+const tempH = makeEl("h3-temp"); tempH.tagName = "h3"; tempH.textContent = "Temperatures";
+tempCard.appendChild(tempH);
+jobRow.appendChild(tempCard);
+
+const cards = [jobRow];
+let top = 100;
+function box(el, h) {
+  el._top = top; el._h = h;
+  el.getBoundingClientRect = () => ({ top: el._top, height: el._h,
+                                     bottom: el._top + el._h,
+                                     left: 0, right: 400 });
+  top += h + 20;
+}
+box(jobRow, 180);
+SECTIONS.slice(1).forEach(s => {
+  const card = s === "setup" ? byId["setup"] : makeEl("card-" + s);
+  card.className = "card";
+  card.setAttribute("data-section", s);
+  const h = makeEl("h3-" + s); h.tagName = "h3"; h.textContent = TITLES[s];
+  card.appendChild(h);
+  box(card, 120);
+  cards.push(card);
+});
+cards.forEach(c => wrap.appendChild(c));
 
 // The file rows are generated as markup, so read the buttons back out of what
 // the page produced and hand each one its own click handler.
@@ -120,7 +195,18 @@ byId["files"].querySelectorAll = function (sel) {
 const sent = [];
 const listeners = [];
 const timers = [];
-const doc = { getElementById: id => byId[id] || null, createElement: () => makeEl("x") };
+const storage = (() => {
+  const m = Object.create(null);
+  return {
+    getItem: k => (k in m ? m[k] : null),
+    setItem: (k, v) => { m[k] = String(v); },
+    removeItem: k => { delete m[k]; },
+  };
+})();
+
+const doc = { getElementById: id => byId[id] || null,
+              createElement: () => makeEl("x"),
+              querySelectorAll: sel => sel.indexOf("[data-section]") >= 0 ? cards : [] };
 
 let readerResult = new ArrayBuffer(8);
 function FileReader() {
@@ -131,7 +217,8 @@ function FileReader() {
 }
 
 const ctx = {
-  document: doc, window: {}, Number, Math, JSON, String, Uint8Array, Boolean, Date,
+  document: doc, window: { localStorage: storage }, Number, Math, JSON, String,
+  Uint8Array, Boolean, Date,
   FileReader: FileReader,
   console: { log: () => {}, error: (...a) => errors.push(a.join(" ")) },
   orca: { postMessage: o => sent.push(o), onMessage: fn => listeners.push(fn) },
@@ -445,15 +532,16 @@ console.log("\nFinding the printer settings");
 // real use would — otherwise the guard below (correctly) refuses to replace it.
 timers.splice(0).forEach(fn => fn());
 
-must("with no address, the connection panel moves to the top", () => {
-  // The bug this covers: the panel sat sixth on the page, so the banner told
-  // the user to open a Settings that does not exist while nothing that would
-  // fix it was on screen.
+must("with no address, the connection panel moves above the sections", () => {
+  // The bug this covers: the panel sat below the fold, so the banner told the
+  // user to open a Settings that does not exist while nothing that would fix
+  // it was on screen.
   deliver({ type: "cfg", cfg: { host: "", port: 8898, serial: "", check_code: "" } });
-  assert(wrap.children.indexOf(byId["banner"]) + 1 ===
-         wrap.children.indexOf(byId["setup"]),
-         "setup is at index " + wrap.children.indexOf(byId["setup"]) +
-         " of " + wrap.children.length);
+  const job = wrap.children.find(c => c.getAttribute &&
+    c.getAttribute("data-section") === "job");
+  assert(wrap.children.indexOf(job) === wrap.children.indexOf(byId["setup"]) + 1,
+         "setup is not directly above the first section (index " +
+         wrap.children.indexOf(byId["setup"]) + ")");
   assert(String(byId["setup"].className).includes("wanted"),
          "setup was not highlighted: " + byId["setup"].className);
 });
@@ -503,6 +591,106 @@ must("a configured tab clears the setup banner", () => {
   deliver({ type: "state", status: STATES.idle, last_slice: null, needs_setup: false });
   assert(byId["banner"].style.display === "none",
          "the setup banner outlived the setup: " + byId["banner"].style.display);
+});
+
+console.log("\nReordering sections");
+
+function card(section) {
+  for (var i = 0; i < cards.length; i++) {
+    if (cards[i].getAttribute("data-section") === section) return cards[i];
+  }
+  return null;
+}
+function order() {
+  return wrap.children.filter(c => c.getAttribute && c.getAttribute("data-section"))
+                     .map(c => c.getAttribute("data-section"));
+}
+function grip(section) {
+  return card(section).querySelector("h3").children[0];
+}
+function dragTo(from, to, after) {
+  var dt = { effectAllowed: "", dropEffect: "", setData: function() {} };
+  var y = card(to)._top + (after ? 90 : 10);
+  grip(from).dispatch("dragstart", { dataTransfer: dt });
+  card(to).dispatch("dragover", { clientY: y, dataTransfer: dt,
+                                 preventDefault: function() {} });
+  card(to).dispatch("drop", { clientY: y, dataTransfer: dt,
+                             preventDefault: function() {} });
+}
+
+must("every section has a drag grip that can take keyboard focus", () => {
+  SECTIONS.forEach(s => {
+    var g = grip(s);
+    assert(g && g.className === "drag", s + " has no grip");
+    assert(g.getAttribute("tabindex") === "0", s + " grip is not focusable");
+  });
+});
+
+must("dragging a section above another reorders it and saves the order", () => {
+  deliver({ type: "cfg", cfg: { host: "10.0.0.9", port: 8898, serial: "SN1",
+                               check_code: "CC", poll_seconds: 3 } });
+  assert(order().join("|") === SECTIONS.join("|"),
+         "unexpected start order: " + order().join(","));
+  dragTo("camera", "job", false);
+  var rest = SECTIONS.filter(function(s) { return s !== "camera" && s !== "job"; });
+  var expected = ["camera", "job"].concat(rest);
+  assert(order().join("|") === expected.join("|"),
+         "order after drag: " + order().join(","));
+  assert(storage.getItem("flashforge-c5.layout.v1") === JSON.stringify(expected),
+         "the order was not saved");
+});
+
+must("the grip's arrow keys reorder without a mouse", () => {
+  grip("history").dispatch("keydown",
+    { key: "ArrowUp", preventDefault: function() {} });
+  var o = order();
+  assert(o.indexOf("history") === 4 && o.indexOf("chart") === 5,
+         "history did not move above the chart: " + o.join(","));
+});
+
+must("reset restores the default order and saves it", () => {
+  sent.length = 0;
+  byId["breset"].dispatch("click");
+  assert(order().join("|") === SECTIONS.join("|"),
+         "order after reset: " + order().join(","));
+  assert(storage.getItem("flashforge-c5.layout.v1") === JSON.stringify(SECTIONS),
+         "the reset order was not saved: " + storage.getItem("flashforge-c5.layout.v1"));
+  var save = sent.find(m => m.type === "save_layout");
+  assert(save && JSON.stringify(save.order) === JSON.stringify(SECTIONS),
+         "reset did not ask the plugin to save the default order");
+});
+
+must("a reload comes back with the saved order", () => {
+  var custom = ["files", "setup", "job", "camera", "material", "maintenance",
+                "chart", "history", "sending"];
+  storage.setItem("flashforge-c5.layout.v1", JSON.stringify(custom));
+  vm.runInContext(JS_SOURCE, ctx);
+  assert(order().join("|") === custom.join("|"),
+         "order after reload: " + order().join(","));
+});
+
+must("a reorder asks the plugin to save the order", () => {
+  sent.length = 0;
+  dragTo("chart", "files", false);
+  var save = sent.find(m => m.type === "save_layout");
+  assert(save, "no save_layout posted");
+  assert(JSON.stringify(save.order) === JSON.stringify(order()),
+         "the plugin received a different order: " + JSON.stringify(save.order));
+});
+
+must("a restart with an empty browser store restores the plugin's order", () => {
+  var saved = order().slice();
+  storage.removeItem("flashforge-c5.layout.v1");
+  SECTIONS.forEach(s => wrap.appendChild(card(s)));
+  listeners.length = 0;
+  vm.runInContext(JS_SOURCE, ctx);
+  deliver({ type: "cfg",
+            cfg: { host: "10.0.0.9", port: 8898, serial: "SN1",
+                   check_code: "CC", poll_seconds: 3 },
+            section_order: saved });
+  assert(order().join("|") === saved.join("|"),
+         "the order after restart: " + order().join(",") +
+         " (expected " + saved.join(",") + ")");
 });
 
 must("the preview panel survives a failed preview", () => {

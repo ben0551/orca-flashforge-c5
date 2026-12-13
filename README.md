@@ -100,6 +100,15 @@ The tab watches and drives the printer. Sending is OrcaSlicer's own button.
   It is the same feed the printer's own screen shows, so it is only private on
   your LAN to the extent your LAN is.
 
+### Rearranging sections
+
+Every card has a grip (⋮⋮) at the right of its heading. Drag it to move that
+section, or focus the grip and press ↑/↓. The Job and Temperatures cards share a
+row and move together. The order is saved in the plugin's settings, so it
+survives a reload and an OrcaSlicer restart; **Reset order** in the header
+restores the default and saves that. If the plugin cannot write its settings,
+the order still applies for the session.
+
 Two things the plugin does that the raw API does not:
 
 - **OrcaSlicer writes `.gcode.3mf` bundles, and the Creator 5 cannot start one.**

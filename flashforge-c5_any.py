@@ -34,7 +34,7 @@ Author: Ben Fischer.  License: MIT.
 # name = "FlashForge Creator 5 Device Tab"
 # description = "Send prints to a FlashForge Creator 5 / 5 Pro over LAN, watch the job and the camera inside OrcaSlicer."
 # author = "Ben Fischer"
-# version = "1.5.0"
+# version = "1.6.0"
 # ///
 
 import base64
@@ -215,7 +215,13 @@ _SETTINGS_LOCK = threading.Lock()
 _SETTINGS_CACHE = None
 
 _SETTINGS_KEYS = ("host", "serial", "check_code", "port", "poll_seconds",
-                  "name", "printers", "active")
+                  "name", "printers", "active", "section_order")
+
+# The tab's sections, in the order the markup uses. The page may reorder them,
+# but never invent or drop one, so a stored order is validated against this
+# list before it is trusted.
+SECTION_IDS = ("job", "camera", "material", "maintenance", "chart",
+               "history", "sending", "files", "setup")
 
 # The single-printer layout older versions wrote. Still read, so an upgrade
 # finds the printer the user already set up instead of asking again.
@@ -391,6 +397,27 @@ def save_settings(update):
             return False, f"{type(exc).__name__}: {exc}"
     _SETTINGS_CACHE = dict(current)
     return True, None
+
+
+def _normalize_layout(order):
+    """Return a complete, valid section order, or None.
+
+    A saved order must be a full list of the known sections, with no duplicates
+    or unknown names. Anything else is refused rather than half-applied: a
+    corrupt settings file should fall back to the default layout, not to a
+    mysterious gap in the tab.
+    """
+    if not isinstance(order, list) or not order:
+        return None
+    out, seen = [], set()
+    for item in order:
+        if not isinstance(item, str) or item not in SECTION_IDS or item in seen:
+            return None
+        seen.add(item)
+        out.append(item)
+    if len(out) != len(SECTION_IDS):
+        return None
+    return out
 
 # --------------------------------------------------------------------------- #
 # OrcaSlicer's own printer preset — the same three values already live there
@@ -1418,7 +1445,20 @@ PAGE = r"""
   .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;
         padding:10px 12px;margin:0 0 10px}
   .card h3{margin:0 0 8px;font-size:12px;letter-spacing:.08em;text-transform:uppercase;
-           color:var(--dim);font-weight:600}
+           color:var(--dim);font-weight:600;display:flex;align-items:center;gap:6px}
+  #hdr{flex-wrap:wrap}
+  button.mini{background:none;border:1px solid var(--line);color:var(--dim);
+              border-radius:99px;padding:2px 8px;font-size:11px;cursor:pointer}
+  button.mini:hover{color:var(--fg);border-color:var(--accent)}
+  /* The grip is the only part of a card that starts a drag, so selecting text
+     or clicking a control inside the card still works. */
+  .card h3 .drag{margin-left:auto;flex:none;width:18px;text-align:center;
+        color:var(--dim);cursor:grab;font-size:13px;line-height:1;letter-spacing:1px;
+        user-select:none}
+  .card h3 .drag:hover{color:var(--accent)}
+  .card h3 .drag:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:3px}
+  .card.dragging{opacity:.45}
+  .card.dragover{border-color:var(--accent);border-style:dashed}
   #hdr{display:flex;align-items:center;gap:8px;margin-bottom:10px}
   #hdr b{font-size:15px}
   .spacer{flex:1}
@@ -1515,6 +1555,8 @@ PAGE = r"""
     <span class="pill" id="pip">—</span>
     <span class="pill" id="pfw">—</span>
     <span class="spacer"></span>
+    <button id="breset" class="mini" type="button"
+            title="Restore the default section order">Reset order</button>
     <span class="small dim" id="stt">connecting…</span>
   </div>
   <div id="banner" class="hidden"></div>
@@ -1532,7 +1574,7 @@ PAGE = r"""
     <div id="fleet" class="hidden" style="margin-top:9px"></div>
   </div>
 
-  <div class="row">
+  <div class="row" data-section="job">
     <div class="card grow">
       <h3>Job</h3>
       <div class="kv"><span>File</span><span id="jfile">—</span></div>
@@ -1560,7 +1602,7 @@ PAGE = r"""
     </div>
   </div>
 
-  <div class="card">
+  <div class="card" data-section="camera">
     <h3>Camera</h3>
     <div class="row" style="margin-top:2px">
       <button id="bcam">View camera</button>
@@ -1575,12 +1617,12 @@ PAGE = r"""
     </div>
   </div>
 
-  <div class="card">
+  <div class="card" data-section="material">
     <h3>Material station</h3>
     <div class="spools" id="spools"><span class="dim small">waiting for the printer…</span></div>
   </div>
 
-  <div class="card">
+  <div class="card" data-section="maintenance">
     <h3>Maintenance</h3>
     <div class="small dim" style="margin-bottom:7px">
       Levelling and input shaper are the two motions the Creator 5 firmware offers. It has no
@@ -1604,13 +1646,13 @@ PAGE = r"""
     <div class="small dim" id="mntnote" style="margin-top:6px"></div>
   </div>
 
-  <div class="card">
+  <div class="card" data-section="chart">
     <h3>Temperatures &mdash; last 30 min</h3>
     <canvas id="chart" class="chart" width="600" height="120"></canvas>
     <div class="small dim" id="charnote" style="margin-top:4px">collecting&hellip;</div>
   </div>
 
-  <div class="card">
+  <div class="card" data-section="history">
     <h3>Print history</h3>
     <div class="kv"><span>Completed jobs</span><b id="hjobs">&mdash;</b></div>
     <div class="kv"><span>Total print time</span><b id="htime">&mdash;</b></div>
@@ -1618,7 +1660,7 @@ PAGE = r"""
     <div id="hist" style="margin-top:7px"></div>
   </div>
 
-  <div class="card">
+  <div class="card" data-section="sending">
     <h3>Sending a print</h3>
     <div class="small dim">
       Slice a model, then use OrcaSlicer's own <b>Send to printer</b> / <b>Print</b> button on
@@ -1627,7 +1669,7 @@ PAGE = r"""
     </div>
   </div>
 
-  <div class="card">
+  <div class="card" data-section="files">
     <h3>Files on the printer</h3>
     <div id="upwrap" class="hidden" style="margin-bottom:8px">
       <div class="bar"><i id="upbar"></i></div>
@@ -1641,7 +1683,7 @@ PAGE = r"""
     <div class="files" id="files"><span class="dim small">loading…</span></div>
   </div>
 
-  <div class="card" id="setup">
+  <div class="card" id="setup" data-section="setup">
     <h3>Printer connection</h3>
     <div class="grid2">
       <label for="host">Address</label>
@@ -1747,6 +1789,234 @@ PAGE = r"""
 
   var state = { spools: [], status: null, cfg: null, files: [], camera: false };
   var pollTimer = null, uploadTimer = null;
+
+  // Section order. The markup order is the default; the user's order is kept in
+  // localStorage so a reload does not put the printer connection panel back at
+  // the bottom. Keep SECTIONS in step with data-section on each section: a
+  // card, or the job/temperatures row, which moves as one unit.
+  var SECTIONS = ["job", "camera", "material", "maintenance",
+                  "chart", "history", "sending", "files", "setup"];
+  var LAYOUT_KEY="flashforge-c5.layout.v1";
+  var layoutTouched = false;
+  var dragSection = null;
+
+  function sectionNodes(){
+    return Array.prototype.slice.call(
+      document.querySelectorAll(
+        "#wrap > .card[data-section], #wrap > .row[data-section]"));
+  }
+
+  function cardNodes(){
+    return sectionNodes();
+  }
+
+  function cardFor(section){
+    var nodes = cardNodes();
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute("data-section") === section) return nodes[i];
+    }
+    return null;
+  }
+
+  function domOrder(){
+    var out = [], nodes = cardNodes();
+    for (var i = 0; i < nodes.length; i++) {
+      var s = nodes[i].getAttribute("data-section");
+      if (SECTIONS.indexOf(s) >= 0 && out.indexOf(s) < 0) out.push(s);
+    }
+    return out;
+  }
+
+  function normalizeOrder(order){
+    if (!Array.isArray(order) || !order.length) return null;
+    var out = [], seen = {};
+    for (var i = 0; i < order.length; i++) {
+      var s = order[i];
+      if (SECTIONS.indexOf(s) < 0 || seen[s]) return null;
+      seen[s] = true;
+      out.push(s);
+    }
+    return out.length === SECTIONS.length ? out : null;
+  }
+
+  function readOrder(){
+    try {
+      var raw = window.localStorage.getItem(LAYOUT_KEY);
+      if (!raw) return null;
+      return normalizeOrder(JSON.parse(raw));
+    } catch (e) { return null; }
+  }
+
+  function saveOrder(order){
+    try { window.localStorage.setItem(LAYOUT_KEY, JSON.stringify(order)); }
+    catch (e) { /* storage can be blocked; the order still holds this page */ }
+    // localStorage is not reliable across an OrcaSlicer restart, so the order
+    // also goes to the plugin's durable settings.
+    post({ type: "save_layout", order: order });
+  }
+
+  function applyOrder(order){
+    var nodes = {};
+    var all = cardNodes();
+    for (var i = 0; i < all.length; i++) {
+      nodes[all[i].getAttribute("data-section")] = all[i];
+    }
+    // Appending in the target order is simpler than inserting around a moving
+    // reference, and every card is one of the wrap's last children.
+    for (var j = 0; j < order.length; j++) {
+      var card = nodes[order[j]];
+      if (card && card.parentNode) card.parentNode.appendChild(card);
+    }
+  }
+
+  function setCardClass(card, name, on){
+    var classes = String(card.className || "").split(/\s+/);
+    var i = classes.indexOf(name);
+    if (on && i < 0) classes.push(name);
+    if (!on && i >= 0) classes.splice(i, 1);
+    card.className = classes.join(" ");
+  }
+
+  function clearDragClasses(){
+    var nodes = cardNodes();
+    for (var i = 0; i < nodes.length; i++) {
+      setCardClass(nodes[i], "dragging", false);
+      setCardClass(nodes[i], "dragover", false);
+    }
+  }
+
+  function markDragTarget(card){
+    var nodes = cardNodes();
+    for (var i = 0; i < nodes.length; i++) {
+      setCardClass(nodes[i], "dragover", nodes[i] === card);
+    }
+  }
+
+  function moveSection(from, toSection, after){
+    if (!from || from === toSection) return;
+    var order = domOrder();
+    var fi = order.indexOf(from), ti = order.indexOf(toSection);
+    if (fi < 0 || ti < 0) return;
+    var item = order.splice(fi, 1)[0];
+    ti = order.indexOf(toSection);
+    if (after) ti += 1;
+    order.splice(ti, 0, item);
+    applyOrder(order);
+    layoutTouched = true;
+    saveOrder(order);
+  }
+
+  function positionSetup(){
+    var setup = $("setup"), banner = $("banner");
+    if (!setup || !banner || !banner.parentNode) return;
+    if (layoutTouched) { setup.className = "card"; return; }
+    // Before the printer is configured the panel is the only thing that matters,
+    // so it sits just above the first content section; once it is configured it
+    // drops to the end. If the user has dragged sections, their order wins.
+    if (!(state.cfg && state.cfg.host)) {
+      var first = sectionNodes()[0];
+      if (first && setup.previousElementSibling !== first) {
+        first.parentNode.insertBefore(setup, first);
+      }
+      setup.className = "card wanted";
+    } else {
+      if (setup.parentNode && setup.parentNode.lastElementChild !== setup) {
+        setup.parentNode.appendChild(setup);
+      }
+      setup.className = "card";
+    }
+  }
+
+  function bindCard(card, section) {
+    if (!section) return;
+    var h = card.querySelector("h3");
+    if (!h || h.querySelector(".drag")) return;
+    var handle = document.createElement("span");
+    handle.className = "drag";
+    handle.setAttribute("draggable", "true");
+    handle.setAttribute("role", "button");
+    handle.setAttribute("tabindex", "0");
+    handle.setAttribute("aria-label",
+      (card.className || "").indexOf("row") >= 0
+        ? "Reorder the job and temperatures section"
+        : "Reorder the " + (h.textContent || "").trim() + " section");
+    handle.title = "Drag to reorder";
+    handle.textContent = "\u22ee\u22ee"; // ⋮⋮
+    h.appendChild(handle);
+
+    handle.addEventListener("dragstart", function(e) {
+      dragSection = section;
+      setCardClass(card, "dragging", true);
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        try { e.dataTransfer.setData("text/plain", section); } catch (err) {}
+      }
+    });
+    handle.addEventListener("dragend", function() {
+      dragSection = null;
+      clearDragClasses();
+    });
+    card.addEventListener("dragover", function(e) {
+      if (!dragSection) return;
+      if (e.preventDefault) e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      if (section === dragSection) return;
+      var rect = card.getBoundingClientRect();
+      markDragTarget(card, e.clientY > rect.top + rect.height / 2);
+    });
+    card.addEventListener("dragleave", function() {
+      setCardClass(card, "dragover", false);
+    });
+    card.addEventListener("drop", function(e) {
+      if (!dragSection) return;
+      if (e.preventDefault) e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      var after = false;
+      if (e.clientY != null && card.getBoundingClientRect) {
+        var rect = card.getBoundingClientRect();
+        after = e.clientY > rect.top + rect.height / 2;
+      }
+      moveSection(dragSection, section, after);
+      dragSection = null;
+      clearDragClasses();
+    });
+    handle.addEventListener("keydown", function(e) {
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      e.preventDefault();
+      var order = domOrder();
+      var from = order.indexOf(section);
+      var to = e.key === "ArrowUp" ? from - 1 : from + 1;
+      if (from < 0 || to < 0 || to >= order.length) return;
+      var item = order.splice(from, 1)[0];
+      order.splice(to, 0, item);
+      applyOrder(order);
+      layoutTouched = true;
+      saveOrder(order);
+      handle.focus();
+    });
+  }
+
+  function initLayout(){
+    var saved = readOrder();
+    if (saved) {
+      layoutTouched = true;
+      applyOrder(saved);
+    }
+    var nodes = cardNodes();
+    for (var i = 0; i < nodes.length; i++) {
+      bindCard(nodes[i], nodes[i].getAttribute("data-section"));
+    }
+  }
+
+  function resetLayout(){
+    layoutTouched = false;
+    applyOrder(SECTIONS);
+    positionSetup();
+    // Save what is actually on screen: if the printer is not configured yet,
+    // reset leaves the connection panel above the sections, and that is the
+    // order the next start should restore.
+    saveOrder(domOrder());
+  }
 
   // ---- rendering -------------------------------------------------------- //
 
@@ -2021,21 +2291,10 @@ PAGE = r"""
                  + " from your OrcaSlicer printer preset.", "ok");
     }
     // Until an address is set this panel is the only thing that matters, so it
-    // must not be the sixth card below the fold. Once configured it drops back
-    // to the end, out of the way.
-    var setup = $("setup"), banner = $("banner");
-    if (!setup || !banner || !banner.parentNode) { return; }
-    if (!cfg.host) {
-      if (banner.nextElementSibling !== setup) {
-        banner.parentNode.insertBefore(setup, banner.nextElementSibling);
-      }
-      setup.className = "card wanted";
-    } else {
-      if (setup.parentNode && setup.parentNode.lastElementChild !== setup) {
-        setup.parentNode.appendChild(setup);
-      }
-      setup.className = "card";
-    }
+    // stays just above the content; once configured it drops to the end.
+    // If the user has dragged sections, their order wins and the panel stays
+    // where they put it.
+    positionSetup();
   }
 
   function setJobRunning(on){
@@ -2069,6 +2328,7 @@ PAGE = r"""
   }
 
   function wire(){
+    $("breset").addEventListener("click", resetLayout);
     $("bsave").addEventListener("click", function(){
       post({ type: "save_cfg", host: $("host").value.trim(),
              port: Number($("port").value) || 8898,
@@ -2158,7 +2418,17 @@ PAGE = r"""
         // The fleet is only worth polling while it is on screen.
         if ($("fleet") && $("fleet").className !== "hidden") { post({ type: "fleet" }); }
         break;
-      case "cfg":
+      case "cfg": {
+        // The durable copy is the source of truth after an OrcaSlicer restart,
+        // where the browser's localStorage may be gone. Apply it before the
+        // form paints so the connection panel is not moved twice.
+        if (Array.isArray(m.section_order)) {
+          var durable = normalizeOrder(m.section_order);
+          if (durable) {
+            layoutTouched = true;
+            applyOrder(durable);
+          }
+        }
         paintCfg(m.cfg, m.orca);
         if (Array.isArray(m.printers)) {
           state.printers = m.printers;
@@ -2166,6 +2436,7 @@ PAGE = r"""
           paintPrinters();
         }
         break;
+      }
       case "temps": paintChart(m.temps); break;
       case "history": paintHistory(m); break;
       case "fleet": paintFleet(m.rows); break;
@@ -2223,6 +2494,7 @@ PAGE = r"""
   // reads as broken, so ask for everything once, right now.
   wire();
   schedule();
+  initLayout();
   paintCfg({});
   post({ type: "hello" });
   post({ type: "history" });
@@ -2266,6 +2538,7 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
                 "remove_printer": self._remove,
                 "camera_on": self._camera_on,
                 "camera_off": self._camera_off,
+                "save_layout": self._save_layout,
             }.get(kind)
             if handler:
                 handler(msg)
@@ -2281,9 +2554,32 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
         # Runs on the UI thread, so this is where the network permission prompt
         # is raised for the first time.
         info = self._sync_from_orca(overwrite=False)
-        self.post_message({"type": "cfg", "cfg": load_settings(), "orca": info})
+        payload = self._cfg_payload()
+        payload["orca"] = info
+        self.post_message(payload)
         self._status({})
         self._files({})
+
+    def _save_layout(self, msg):
+        """Persist the user's section order in the plugin's own settings.
+
+        The page's localStorage lives inside OrcaSlicer's webview and is not
+        guaranteed to survive an application restart, so the order has to have
+        a home that does. settings.json already survives plugin updates because
+        it lives beside orca_plugins rather than inside the plugin directory.
+        """
+        order = _normalize_layout(msg.get("order"))
+        if order is None:
+            self.post_message({"type": "log",
+                               "message": "Could not save the section order: "
+                                          "it is not a complete list of sections."})
+            return
+        ok, error = save_settings({"section_order": order})
+        if not ok:
+            self.post_message({"type": "log",
+                               "message": f"Could not save the section order: {error}"})
+            return
+        self.post_message({"type": "layout", "order": order})
 
     def _sync_from_orca(self, overwrite):
         """Copy what OrcaSlicer already knows into the plugin's own settings.
@@ -2304,7 +2600,9 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
 
     def _load_orca(self, _msg):
         info = self._sync_from_orca(overwrite=True)
-        self.post_message({"type": "cfg", "cfg": load_settings(), "orca": info})
+        payload = self._cfg_payload()
+        payload["orca"] = info
+        self.post_message(payload)
         if not info["found"]:
             self.post_message({
                 "type": "log",
@@ -2464,6 +2762,7 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
         """The settings plus the printer list, so one message repaints both."""
         cfg = load_settings()
         payload = {"type": "cfg", "cfg": cfg,
+                   "section_order": cfg.get("section_order"),
                    "printers": printer_list(cfg),
                    "activePrinter": (active_printer(cfg) or {}).get("id")}
         if orca is not None:
