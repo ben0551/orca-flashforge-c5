@@ -50,6 +50,7 @@ class MockPrinter:
             "remainingDiskSpace": 12.5,
             "ipAddr": "127.0.0.1",
             "name": "Creator 5 Pro",
+            "model": "Creator 5 Pro",
             "firmwareVersion": "2.0.0",
             "matlStationInfo": {"slotCnt": 4, "currentSlot": 1, "slotInfos": SPOOLS},
         }

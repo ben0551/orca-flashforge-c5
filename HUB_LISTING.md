@@ -13,7 +13,7 @@ one plugin.
 | 1 | Plugin file carries a target-OS suffix — `any` for a pure Python plugin | Done: `flashforge-c5_any.py` |
 | 2 | A `LICENSE` file at the repo root | Done: MIT |
 | 3 | `.py` only, no binaries/archives/symlinks in the upload | Done: one `.py` each |
-| 4 | Release tag is a semantic version greater than the one listed | `v1.3.1` on first publish |
+| 4 | Release tag is a semantic version greater than the one listed | `v1.7.0` source version; no release/tag created here |
 | 5 | Repo connected in the portal: **Plugins → Shared → the plugin → Edit plugin → GitHub publishing** → `ben0551/orca-flashforge-c5` → Connect | Not yet — manual step, needs your login |
 | 6 | Portal metadata filled: compatible OrcaSlicer version, supported OS, tags | Not yet — set in the portal, once per listing |
 | 7 | Listing icon uploaded (set in the portal, not in plugin metadata) | Ready: `icon.png` (512), `icon-256.png`, `icon-128.png` |
@@ -69,11 +69,9 @@ page.
 > firmware hides the printer behind its own cloud app, so OrcaSlicer will not send
 > to it or show its status. This plugin talks to the printer's own local API on
 > port 8898 instead: a FlashForge C5 tab with live status, temperatures, the
-> 4-slot material station, job control, and the files already on the printer with
-> a plate preview and one-click reprint — plus a printer agent so OrcaSlicer's own
-> Send and Print buttons work too. If the printer is already set up in OrcaSlicer
-> under its **Flashforge** host type, the plugin reads the address, serial and
-> access code from there rather than asking again.
+> 4-slot material station, job control, and files with previews and reprint, plus
+> a Creator 5 printer agent. Adventurer 5M / 5M Pro / AD5X status is monitor-only;
+> their controls and sends are blocked, and this support has not been hardware-tested.
 
 **Long description**
 
@@ -110,6 +108,13 @@ page.
 > - The firmware pads idle-state job fields with uninitialised memory, so the
 >   plugin zeroes the job block when the printer is idle rather than showing
 >   garbage.
+>
+> **Model support.** Creator 5 / 5 Pro retains full controls and printer-agent
+> sending. Adventurer 5M / 5M Pro / AD5X can be detected and monitored, but all
+> control and send paths are blocked; this monitor-only Adventurer support has
+> not been hardware-tested. The device report must confirm Creator-family identity
+> before Creator controls are enabled, so a stale OrcaSlicer preset cannot
+> authorize them by itself.
 >
 > **What this plugin reads, in the terms a security review asks for it.** Exactly
 > four keys, and no others: the printer's address, its serial number, its LAN check

@@ -1,4 +1,4 @@
-"""FlashForge Creator 5 Device Tab — an OrcaSlicer plugin for the Creator 5 / 5 Pro.
+"""FlashForge Creator 5 Device Tab — Creator 5 controls and Adventurer monitoring.
 
 What it does
 ------------
@@ -32,9 +32,9 @@ Author: Ben Fischer.  License: MIT.
 #
 # [tool.orcaslicer.plugin]
 # name = "FlashForge Creator 5 Device Tab"
-# description = "Send prints to a FlashForge Creator 5 / 5 Pro over LAN, watch the job and the camera inside OrcaSlicer."
+# description = "Creator 5 LAN controls plus monitor-only Adventurer 5M/5M Pro/AD5X status."
 # author = "Ben Fischer"
-# version = "1.6.0"
+# version = "1.7.0"
 # ///
 
 import base64
@@ -62,6 +62,81 @@ PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 LEGACY_SETTINGS_FILE = os.path.join(PLUGIN_DIR, "settings.json")
 
 SETTINGS_SLUG = 'flashforge-c5'
+
+
+# Model detection is deliberately conservative: never infer a supported family
+# from a user-facing printer nickname alone. A device report takes precedence;
+# the selected OrcaSlicer preset is fallback only when the device is silent.
+SUPPORTED_MODELS = {
+    "creator5": {"family": "creator", "display": "Creator 5"},
+    "creator5pro": {"family": "creator", "display": "Creator 5 Pro"},
+    "adventurer5m": {"family": "adventurer5m", "display": "Adventurer 5M"},
+    "adventurer5mpro": {"family": "adventurer5m", "display": "Adventurer 5M Pro"},
+    "ad5x": {"family": "ad5x", "display": "AD5X"},
+}
+PID_MODELS = {0x0023: "Adventurer 5M", 0x0024: "Adventurer 5M Pro", 0x0026: "AD5X"}
+
+
+def detect_model(raw, preset=""):
+    """Resolve model from raw device fields first, then an explicit preset model.
+
+    Returns a stable family, display name and source; unknown stays unknown.
+    """
+    raw = raw if isinstance(raw, dict) else {}
+    fields = []
+    for field in ("model", "modelName", "printerModel", "productName"):
+        val = raw.get(field)
+        if val not in (None, ""):
+            fields.append(str(val))
+    pid = raw.get("pid", raw.get("productId", raw.get("productID")))
+    if pid is not None:
+        try:
+            number = int(str(pid), 0) if isinstance(pid, str) else int(pid)
+            if number in PID_MODELS:
+                fields.insert(0, PID_MODELS[number])
+        except (TypeError, ValueError):
+            pass
+    unknown_value = ""
+    for value in fields:
+        compact = "".join(ch for ch in value.lower() if ch.isalnum())
+        if compact in SUPPORTED_MODELS:
+            return {**SUPPORTED_MODELS[compact], "source": "device"}
+        if compact == "creator5plus":
+            return {"family": "creator", "display": "Creator 5 Plus", "source": "device"}
+        if compact and not unknown_value:
+            unknown_value = value
+    if unknown_value:
+        # A reported but unrecognized device model is not a silent report.
+        return {"family": "unknown", "display": unknown_value, "source": "device"}
+    # Firmware often exposes the model only as the device's display name. Treat
+    # a recognized value as device evidence, but ignore an arbitrary nickname.
+    for field in ("machineName", "name"):
+        value = str(raw.get(field) or "")
+        compact_name = "".join(ch for ch in value.lower() if ch.isalnum())
+        if compact_name in SUPPORTED_MODELS:
+            return {**SUPPORTED_MODELS[compact_name], "source": "device"}
+        if compact_name == "creator5plus":
+            return {"family": "creator", "display": "Creator 5 Plus", "source": "device"}
+    compact = "".join(ch for ch in str(preset or "").lower() if ch.isalnum())
+    if compact in SUPPORTED_MODELS:
+        return {**SUPPORTED_MODELS[compact], "source": "preset"}
+    if compact == "creator5plus":
+        return {"family": "creator", "display": "Creator 5 Plus", "source": "preset"}
+    return {"family": "unknown", "display": "Unknown / unreported model", "source": "none"}
+
+
+def preset_model_name():
+    """Best-effort selected preset model; never overrides a device report."""
+    try:
+        bundle = orca.host.preset_bundle()
+        preset = bundle.current_printer_preset()
+        for key in ("printer_model", "model", "printer_model_id", "name"):
+            value = _preset_value(preset, key)
+            if value:
+                return str(value)
+    except Exception:
+        pass
+    return ""
 
 
 def orca_data_dir():
@@ -966,11 +1041,12 @@ def _pick(d, *keys, default=None):
     return default
 
 
-def normalize_detail(d):
+def normalize_detail(d, preset=""):
     """Map raw firmware fields onto a stable shape for the tab."""
     if not isinstance(d, dict):
         return {}
     status = str(_pick(d, "status", "machineStatus", default="unknown")).lower()
+    model = detect_model(d, preset or preset_model_name())
     active = status in ACTIVE_STATES
 
     progress = _num(_pick(d, "printProgress", "progress"), 0.0)
@@ -1037,6 +1113,14 @@ def normalize_detail(d):
 
     return {
         "status": status,
+        "model": model["display"],
+        "family": model["family"],
+        "model_source": model["source"],
+        "capabilities": {
+            "monitor": model["family"] in ("creator", "adventurer5m", "ad5x"),
+            "creator_controls": model["family"] == "creator" and model["source"] == "device",
+            "adventurer_controls": False,
+        },
         "active": active,
         "ip": _pick(d, "ipAddr", default=""),
         "name": _pick(d, "name", "machineName", default="Creator 5"),
@@ -2023,10 +2107,18 @@ PAGE = r"""
   function paint(s){
     if (!s) { return; }
     state.status = s;
-    $("pname").textContent = s.name || "FlashForge";
+    $("pname").textContent = (s.model || "Unknown model") + " · " + (s.name || "FlashForge");
     $("pip").textContent   = s.ip || "—";
     $("pfw").textContent   = s.firmware ? ("fw " + s.firmware) : "—";
+    var creatorControls = s.family === "creator" && s.model_source === "device";
+    ["bpause", "bresume", "bcancel", "blight", "bclear", "bcam",
+     "blevel", "bshaper", "btimer"].forEach(function(id) {
+      var button = $(id);
+      button.disabled = !creatorControls;
+      button.title = creatorControls ? "" : "Unavailable: this build is monitor-only for this model.";
+    });
     var st = s.status || "unknown";
+    if (!creatorControls) { st += " · monitor-only (controls/send unavailable)"; }
     var dot = $("dot");
     dot.className = "dot " + (s.active ? "busy" : "ok");
     $("stt").textContent = st;
@@ -2213,7 +2305,9 @@ PAGE = r"""
                                                   : "stored on printer") +
              '</div></div><div class="fbtns">' +
              '<button data-preview="' + esc(name) + '">Preview</button>' +
-             '<button data-reprint="' + esc(name) + '">Reprint</button>' +
+             '<button data-reprint="' + esc(name) + '"' +
+             ((state.status || {}).family === "creator" && (state.status || {}).model_source === "device" ? "" : " disabled title=\"Unavailable: model not device-confirmed for Creator 5 controls\"") +
+             '>Reprint</button>' +
              '</div></div>';
     }
     $("files").innerHTML = out;
@@ -2407,7 +2501,6 @@ PAGE = r"""
     switch (m.type) {
       case "state":
         paint(m.status);
-        $("stt").textContent = (m.status && m.status.status) || "unknown";
         showSetupBanner(!!m.needs_setup);
         if (Array.isArray(m.temps)) { paintChart(m.temps); }
         if (Array.isArray(m.printers)) {
@@ -2541,6 +2634,13 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
                 "save_layout": self._save_layout,
             }.get(kind)
             if handler:
+                if kind in ("reprint", "control", "maintenance", "camera_on"):
+                    model = detect_model(RUNTIME.client().detail(), preset_model_name())
+                    if model["family"] != "creator" or model["source"] != "device":
+                        self.post_message({"type": "log", "message":
+                            f"{model['display']} is monitor-only in this build; "
+                            "Creator 5 controls are blocked for safety."})
+                        return
                 handler(msg)
         except PrinterError as exc:
             self.post_message({"type": "error", "message": str(exc)})
@@ -3016,7 +3116,7 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
     def get_agent_info(self):
         return orca.printer_agent.AgentInfo(
             AGENT_ID, "FlashForge Creator 5", "1.0.0",
-            "FlashForge Creator 5 / 5 Pro over the LAN HTTP API on port 8898.")
+            "Creator 5 LAN controls and monitor-only Adventurer 5M/5M Pro/AD5X.")
 
     # -- host callbacks ----------------------------------------------------- #
 
@@ -3096,7 +3196,13 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
                 return -1
             # A quick probe doubles as the credential check.
             try:
-                client.detail(timeout=6)
+                live_detail = client.detail(timeout=6)
+                model = detect_model(live_detail, preset_model_name())
+                if model["family"] != "creator" or model["source"] != "device":
+                    self._emit("local_connect", 1, getattr(params, "dev_id", host),
+                               f"{model['display']} is monitor-only in this build; "
+                               "printer-agent sending is disabled.")
+                    return -1
             except PrinterError as exc:
                 self._emit("local_connect", 1, getattr(params, "dev_id", host), str(exc))
                 return -1
@@ -3122,6 +3228,8 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
             command = ((payload or {}).get("print") or {}).get("command") or ""
             param = ((payload or {}).get("print") or {}).get("param") or ""
             client = self._client(dev_id)
+            if command in ("gcode_line", "set_bed_temp", "pause", "resume", "stop"):
+                self._require_creator(client)
             if command == "gcode_line" and param:
                 for line in str(param).splitlines():
                     line = line.strip()
@@ -3162,6 +3270,14 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
             or cfg.get("check_code") or ""
         return Creator5(host, cfg.get("serial") or "", code, port)
 
+    def _require_creator(self, client=None):
+        client = client or self._client()
+        model = detect_model(client.detail(timeout=6), preset_model_name())
+        if model["family"] != "creator" or model["source"] != "device":
+            raise PrinterError(f"{model['display']} is monitor-only in this build; "
+                               "Creator 5 agent actions are blocked.")
+        return client
+
     # -- jobs --------------------------------------------------------------- #
 
     def start_send_gcode_to_sdcard(self, params, update_fn, cancel_fn, wait_fn):
@@ -3174,6 +3290,7 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
             if getattr(params, "project_name", "") == "verify_job":
                 client.detail(timeout=6)
                 return 0
+            self._require_creator(client)
             if update_fn:
                 update_fn(1, 0, "Uploading to the Creator 5")
             send_path, _ = unwrap_for_printer(filename)
@@ -3192,7 +3309,7 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
     def start_local_print(self, params, update_fn, cancel_fn):
         """Print a sliced file over LAN: upload it, then start it."""
         try:
-            client = self._client()
+            client = self._require_creator(self._client())
             filename = getattr(params, "filename", "")
             if not filename or not os.path.exists(filename):
                 return -1
@@ -3223,7 +3340,7 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
     def start_sdcard_print(self, params, update_fn, cancel_fn):
         """Print a file that is already on the printer."""
         try:
-            client = self._client()
+            client = self._require_creator(self._client())
             filename = getattr(params, "filename", "")
             if not filename:
                 return -1

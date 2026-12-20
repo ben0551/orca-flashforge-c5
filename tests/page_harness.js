@@ -365,7 +365,13 @@ must("a live job paints progress, layer and timings", () => {
   assert(byId["jel"].textContent === "10m 0s", "elapsed: " + byId["jel"].textContent);
   assert(byId["jrem"].textContent === "15m 0s", "remaining: " + byId["jrem"].textContent);
   assert(byId["dot"].className === "dot busy", "status dot: " + byId["dot"].className);
-  assert(byId["pname"].textContent === "Creator 5 Pro", "printer name");
+  assert(byId["pname"].textContent === "Creator 5 Pro · Creator 5 Pro", "detected model and printer name");
+  deliver({ type: "state", status: Object.assign({}, STATES.live,
+            { family: "adventurer5m", model: "Adventurer 5M Pro" }) });
+  assert(byId["bpause"].disabled === true, "Creator control not disabled for Adventurer");
+  assert(byId["stt"].textContent.indexOf("monitor-only") >= 0,
+         "monitor-only reason not visible: " + byId["stt"].textContent);
+  deliver({ type: "state", status: STATES.live });
 });
 must("temperatures and the material station render", () => {
   assert(byId["nozzles"].innerHTML.indexOf("Tool 4") >= 0, "nozzles missing");

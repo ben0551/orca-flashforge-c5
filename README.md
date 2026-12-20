@@ -1,5 +1,10 @@
 # FlashForge Creator 5 Device Tab — an OrcaSlicer plugin
 
+Creator 5 / 5 Pro retains the existing **FlashForge Creator 5 Device Tab**
+identity in v1.7.0. This release adds status monitoring for Adventurer 5M,
+5M Pro, and AD5X devices; their sending and control paths remain deliberately
+blocked. Adventurer support is monitor-only and has **not been hardware-tested**.
+
 Send prints to a FlashForge Creator 5 / 5 Pro from inside OrcaSlicer and watch the
 job there, instead of handing the file to FlashForge's own app or a web page.
 
@@ -47,8 +52,8 @@ pin itself to dark.
 
 | Capability | Type | What it does |
 |---|---|---|
-| **FlashForge C5** tab | `pages` | Live status, temperatures, a **30-minute temperature chart**, the 4-slot material station, a **live camera view**, job progress, pause/resume/cancel, light and clear-platform, **maintenance** (bed levelling, input shaper, auto-shutdown timer), a **print history** with totals that survives restarts, and the files stored on the printer with a plate **preview** and one-click **reprint**. When a print finishes, is cancelled or the printer reports an error, OrcaSlicer raises a notification in the 3D view. |
-| **FlashForge Creator 5** | `printer-connection` | Makes OrcaSlicer's own **Send to printer** / **Print** buttons work against the Creator 5. This is the sending path — the tab watches and drives the machine. |
+| **FlashForge C5** tab | `pages` | Live status, temperatures, a **30-minute temperature chart**, the 4-slot material station, a **live camera view**, job progress, pause/resume/cancel, light and clear-platform, **maintenance** (bed levelling, input shaper, auto-shutdown timer), a **print history** with totals that survives restarts, and the files stored on the printer with a plate **preview** and one-click **reprint**. Creator 5 controls are only enabled after the device itself confirms the Creator family. Adventurer 5M / 5M Pro / AD5X are status-only; those models have not been hardware-tested. When a print finishes, is cancelled or the printer reports an error, OrcaSlicer raises a notification in the 3D view. |
+| **FlashForge Creator 5** | `printer-connection` | Makes OrcaSlicer's own **Send to printer** / **Print** buttons work against a device-confirmed Creator 5. Adventurer families are rejected before send actions. |
 
 ## Install
 

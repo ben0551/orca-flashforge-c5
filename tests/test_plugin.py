@@ -199,6 +199,28 @@ def main():
             check("the printer file list comes back",
                   tab.latest("files") is not None)
 
+            # Exercise family classification against raw mock firmware replies,
+            # and ensure Creator-only actions never reach an Adventurer device.
+            printer.set(name="Adventurer 5M Pro", model="Adventurer 5M Pro")
+            tab.send({"type": "status"})
+            adventurer_state = tab.latest("state")["status"]
+            control_count = len(printer.controls)
+            tab.send({"type": "control", "command": "pause"})
+            check("raw Adventurer status is identified as monitor-only",
+                  adventurer_state["family"] == "adventurer5m"
+                  and adventurer_state["model"] == "Adventurer 5M Pro")
+            check("Adventurer control is blocked before printer command",
+                  len(printer.controls) == control_count
+                  and "monitor-only" in (tab.latest("log") or {}).get("message", ""))
+            printer.set(name="Mystery FlashForge", model="Mystery FlashForge")
+            tab.send({"type": "status"})
+            unknown_controls = len(printer.controls)
+            tab.send({"type": "control", "command": "pause"})
+            check("unknown device is fail-closed for control",
+                  len(printer.controls) == unknown_controls)
+            printer.set(name="Creator 5 Pro", model="Creator 5 Pro")
+            tab.send({"type": "status"})
+
             check("the tab exposes its HTML", "<div id=\"wrap\">" in page.get_ui())
             check("the tab keeps its short name", page.get_name() == "FlashForge C5")
 
@@ -240,8 +262,34 @@ def main():
             plugin_text = open(os.path.join(workdir, "flashforge-c5_any.py"),
                                encoding="utf-8").read()
             check("the marketplace name is the descriptive one",
-                  '# name = "FlashForge Creator 5 Device Tab"' in plugin_text
-                  and '# name = "FlashForge C5"' not in plugin_text)
+                  'name = "FlashForge Creator 5 Device Tab"' in plugin_text
+                  and 'version = "1.7.0"' in plugin_text)
+
+            # Raw device identity wins over preset fallback; unknown stays unknown.
+            model_cases = [
+                ({"model": "Creator 5 Pro"}, "AD5X", "creator"),
+                ({"name": "Creator 5 Pro"}, "", "creator"),
+                ({"pid": 0x0023}, "", "adventurer5m"),
+                ({"productId": "0x0024"}, "", "adventurer5m"),
+                ({"modelName": "AD5X"}, "", "ad5x"),
+                ({}, "Adventurer 5M", "adventurer5m"),
+                ({"model": "Unlisted Printer"}, "AD5X", "unknown"),
+                ({}, "", "unknown"),
+            ]
+            for raw_model, preset_model, expected_family in model_cases:
+                resolved = plugin.detect_model(raw_model, preset_model)
+                check("family detection " + expected_family,
+                      resolved["family"] == expected_family,
+                      str(resolved))
+            check("unknown model fails closed for creator controls",
+                  not plugin.normalize_detail({"model": "Mystery printer"})["capabilities"]["creator_controls"])
+            check("Adventurer family is monitor-only",
+                  plugin.normalize_detail({"model": "Adventurer 5M Pro"})["capabilities"] ==
+                  {"monitor": True, "creator_controls": False, "adventurer_controls": False})
+            stale_preset = plugin.normalize_detail({}, preset="Creator 5 Pro")
+            check("a stale Creator preset cannot authorize controls without device confirmation",
+                  stale_preset["family"] == "creator" and stale_preset["model_source"] == "preset"
+                  and not stale_preset["capabilities"]["creator_controls"])
 
             # Idle firmware pads the job block with uninitialised memory; the
             # normaliser must not pass that through.
@@ -551,13 +599,27 @@ def main():
             print("\nPrinter agent")
             agent = plugin.FlashForgeAgent()
             info = agent.get_agent_info()
-            check("the agent registers a unique id", info.id == "flashforge_c5")
+            check("the agent registers the existing Creator 5 id", info.id == "flashforge_c5")
             check("the agent reports as a printer-connection capability",
                   agent.get_type() == fake_orca.PluginType.PrinterConnection)
             params = fake_orca.PrinterConnectionParams(
                 dev_id=host, host=host, port=str(port), password="CODE9")
             check("connect_printer succeeds against a reachable, authorised printer",
                   agent.connect_printer(params) == 0)
+            printer.set(name="AD5X", model="AD5X")
+            check("printer agent refuses Adventurer-family send connection",
+                  agent.connect_printer(params) == -1)
+            before_ad5x_control = len(printer.controls)
+            blocked_result = agent.send_message_to_printer(
+                host, json.dumps({"print": {"command": "pause"}}), 0, False)
+            check("printer-agent control is blocked for Adventurer",
+                  blocked_result == -1 and len(printer.controls) == before_ad5x_control)
+            before_ad5x_upload = len(printer.uploads)
+            blocked_print = agent.start_local_print(
+                fake_orca.PrintParams(filename=bundle, dev_id=host), lambda *a: None, lambda: False)
+            check("printer-agent upload is blocked for Adventurer",
+                  blocked_print == -1 and len(printer.uploads) == before_ad5x_upload)
+            printer.set(name="Creator 5 Pro", model="Creator 5 Pro")
             bad = fake_orca.PrinterConnectionParams(
                 dev_id="127.0.0.1", host="127.0.0.1", port=str(port),
                 password="WRONG")
