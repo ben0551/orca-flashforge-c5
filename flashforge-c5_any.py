@@ -1,4 +1,4 @@
-"""FlashForge Creator 5 Device Tab — Creator 5 controls and Adventurer read-only catalogue.
+"""FlashForge Creator 5 Device Tab — Creator 5 controls and Adventurer controls.
 
 What it does
 ------------
@@ -20,10 +20,9 @@ Two capabilities, registered by one plugin:
   printer / Print buttons work against the Creator 5, so printing stays the
   ordinary OrcaSlicer flow and the tab is there to watch and drive the machine.
 
-Adventurer 5M / 5M Pro / AD5X are read-only: status, temperatures, job readings,
-the stored-file catalogue with previews, and an AD5X homing indicator. Their
-upload, print, control and camera paths stay blocked until a matching device
-validates them.
+Adventurer 5M / 5M Pro / AD5X get device-confirmed controls: job, light,
+maintenance, temperature, IFS, file/reprint and send/print. Manual motion is
+opt-in behind a per-printer experimental flag; the camera stays disabled.
 
 Only the Python standard library is used, so nothing has to be downloaded at
 plugin load time.
@@ -37,9 +36,9 @@ Author: Ben Fischer.  License: MIT.
 #
 # [tool.orcaslicer.plugin]
 # name = "FlashForge Creator 5 Device Tab"
-# description = "Creator 5 LAN controls plus Adventurer 5M/5M Pro/AD5X status and read-only file catalogue."
+# description = "Creator 5 LAN controls plus Adventurer 5M/5M Pro/AD5X controls and file catalogue."
 # author = "Ben Fischer"
-# version = "2.0.0"
+# version = "2.1.0"
 # ///
 
 import base64
@@ -290,6 +289,7 @@ CHUNK_BYTES = 512 * 1024
 AD5X_TCP_PORT = 8899
 AD5X_STATUS_INTERVAL = 30.0
 AD5X_TCP_TIMEOUT = 0.35
+ADVENTURER_MOTION_LOCK = threading.Lock()
 
 
 def parse_ad5x_m119(reply):
@@ -385,6 +385,165 @@ def read_ad5x_homing(host, timeout=AD5X_TCP_TIMEOUT):
     return result
 
 # --------------------------------------------------------------------------- #
+# Adventurer TCP control (port 8899)
+# --------------------------------------------------------------------------- #
+
+def parse_axis_position(reply, axis):
+    match = re.search(r"\b" + axis + r":[ \t]*(-?\d+(?:\.\d+)?)(?=\s|$)",
+                      reply or "", re.IGNORECASE)
+    return float(match.group(1)) if match else None
+
+
+class AdventurerTCP:
+    """Short-lived TCP control session for Adventurer 5M / AD5X.
+
+    The printer accepts G-code over port 8899 after ``~M601 S1`` and expects
+    ``~M602`` to release the session. Every operation checks the printer's own
+    idle state inside the same session as the move, so a job cannot start
+    between the check and the command. Motion is bounded by the model envelope
+    and extrusion is refused below 180 °C.
+    """
+
+    def __init__(self, host, port=AD5X_TCP_PORT, timeout=2.0):
+        self.host = host
+        self.port = int(port or AD5X_TCP_PORT)
+        self.timeout = timeout
+
+    def _open(self, timeout):
+        return socket.create_connection((self.host, self.port), timeout=timeout)
+
+    def _send(self, sock, code, deadline):
+        sock.sendall((code + "\r\n").encode("ascii"))
+        reply = _tcp_read_until_ok(sock, deadline)
+        if re.search(r"control failed|\b(?:error|failed|denied)\b|must home", reply, re.I):
+            raise PrinterError(f"Printer rejected {code.split()[0]}: "
+                               f"{reply.strip().splitlines()[0][:120]}")
+        return reply
+
+    def _run(self, work, timeout=8.0):
+        deadline = time.monotonic() + max(1.0, timeout)
+        sock = self._open(min(2.0, timeout))
+        with sock:
+            try:
+                self._send(sock, "M601 S1", min(deadline,
+                                                time.monotonic() + 1.5))
+            except (OSError, PrinterError, TimeoutError) as exc:
+                raise PrinterError(f"Printer denied the TCP control session: {exc}")
+            try:
+                return work(sock, deadline)
+            finally:
+                try:
+                    sock.sendall(b"~M602\r\n")
+                except OSError:
+                    pass
+
+    def _idle(self, sock, deadline):
+        reply = self._send(sock, "M119", deadline)
+        state = re.search(r"^MachineStatus:[ \t]*(\S+)", reply, re.M | re.I)
+        move = re.search(r"^MoveMode:[ \t]*(\S+)", reply, re.M | re.I)
+        if not state:
+            raise PrinterError("Printer did not report its machine state")
+        if state.group(1).upper() not in ("READY", "IDLE"):
+            raise PrinterError("Printer must be idle for this command")
+        if move and move.group(1).upper() not in ("READY", "IDLE"):
+            raise PrinterError("Printer is still moving; wait for it to stop")
+        return reply
+
+    def _position(self, sock, deadline):
+        reply = self._send(sock, "M114", deadline)
+        position = {axis: parse_axis_position(reply, axis) for axis in "XYZ"}
+        if any(value is None for value in position.values()):
+            raise PrinterError("Printer did not report the axis position")
+        return position
+
+    def home(self):
+        def work(sock, deadline):
+            self._idle(sock, deadline)
+            # Homing can take tens of seconds; give it its own budget.
+            self._send(sock, "G28", time.monotonic() + 35.0)
+            return "Homing command sent."
+        return self._run(work, timeout=40.0)
+
+    def move(self, axis, delta, family="adventurer5m"):
+        axis = str(axis).upper()
+        if axis not in "XYZ":
+            raise PrinterError("Unknown axis")
+        delta = int(delta)
+        if delta == 0 or abs(delta) > 50:
+            raise PrinterError("Move must be between 1 and 50 mm")
+
+        def work(sock, deadline):
+            self._idle(sock, deadline)
+            position = self._position(sock, deadline)
+            target = position[axis] + delta
+            if axis in "XY" and family == "adventurer5m":
+                low, high = -110.0, 110.0
+            else:
+                low, high = 0.0, 220.0
+            if axis == "Z":
+                low, high = 0.0, 220.0
+            if not low <= target <= high:
+                raise PrinterError(
+                    f"{axis} target {target:.1f} mm is outside {low:.0f}–{high:.0f} mm")
+            self._send(sock, "G90", deadline)
+            self._send(sock, f"G1 {axis}{target:.3f} F300", deadline)
+            return f"{axis} move sent (target {target:.1f} mm)."
+
+        return self._run(work, timeout=12.0)
+
+    def extrude(self, delta):
+        delta = int(delta)
+        if delta == 0 or abs(delta) > 50:
+            raise PrinterError("Extrusion must be between 1 and 50 mm")
+
+        def work(sock, deadline):
+            self._idle(sock, deadline)
+            reading = self._send(sock, "M105", deadline)
+            temp = re.search(r"\bT0:[ \t]*(\d+(?:\.\d+)?)\s*/", reading)
+            if not temp or float(temp.group(1)) < 180:
+                raise PrinterError("Heat the nozzle to at least 180 °C first")
+            self._send(sock, "G92 E0", deadline)
+            self._send(sock, f"G1 E{delta} F120", deadline)
+            return "Extrusion command sent." if delta > 0 else "Retraction command sent."
+
+        return self._run(work, timeout=12.0)
+
+    def set_nozzle(self, temperature):
+        temperature = max(0, min(300, int(temperature)))
+
+        def work(sock, deadline):
+            self._idle(sock, deadline)
+            self._send(sock, f"M104 S{temperature}", deadline)
+            for attempt in range(4):
+                if attempt:
+                    time.sleep(0.5)
+                reading = self._send(sock, "M105", deadline)
+                target = re.search(r"\bT0:[ \t]*\d+(?:\.\d+)?\s*/\s*(\d+(?:\.\d+)?)",
+                                   reading)
+                if target and abs(float(target.group(1)) - temperature) <= 1:
+                    return f"Nozzle target confirmed at {temperature} °C."
+            raise PrinterError("Printer did not confirm the nozzle target")
+
+        return self._run(work, timeout=12.0)
+
+    def set_bed(self, temperature):
+        temperature = max(0, min(120, int(temperature)))
+
+        def work(sock, deadline):
+            self._idle(sock, deadline)
+            self._send(sock, f"M140 S{temperature}", deadline)
+            return f"Bed target command sent ({temperature} °C)."
+
+        return self._run(work, timeout=10.0)
+
+    def release(self):
+        def work(sock, deadline):
+            self._idle(sock, deadline)
+            self._send(sock, "M18", deadline)
+            return "Motor release command sent."
+        return self._run(work, timeout=10.0)
+
+# --------------------------------------------------------------------------- #
 # Settings (kept next to the plugin)
 # --------------------------------------------------------------------------- #
 
@@ -392,18 +551,24 @@ _SETTINGS_LOCK = threading.Lock()
 _SETTINGS_CACHE = None
 
 _SETTINGS_KEYS = ("host", "serial", "check_code", "port", "poll_seconds",
-                  "name", "printers", "active", "section_order")
+                  "name", "printers", "active", "section_order",
+                  "experimental_controls")
 
 # The tab's sections, in the order the markup uses. The page may reorder them,
 # but never invent or drop one, so a stored order is validated against this
 # list before it is trusted.
-SECTION_IDS = ("job", "camera", "material", "maintenance", "chart",
-               "history", "sending", "files", "setup")
+SECTION_IDS = ("job", "camera", "material", "maintenance", "manual",
+               "chart", "history", "sending", "files", "setup")
+# Orders saved before the manual section existed are still valid; the new
+# section is appended rather than resetting the user's layout.
+LEGACY_SECTION_IDS = tuple(section for section in SECTION_IDS
+                           if section != "manual")
 
 # The single-printer layout older versions wrote. Still read, so an upgrade
 # finds the printer the user already set up instead of asking again.
 LEGACY_PRINTER_ID = "legacy"
-PRINTER_FIELDS = ("name", "host", "port", "serial", "check_code", "poll_seconds")
+PRINTER_FIELDS = ("name", "host", "port", "serial", "check_code", "poll_seconds",
+                  "experimental_controls")
 
 
 def printer_list(cfg=None):
@@ -418,6 +583,7 @@ def printer_list(cfg=None):
         entry["name"] = entry["name"] or entry["host"]
         entry["port"] = int(entry["port"] or DEFAULT_API_PORT)
         entry["poll_seconds"] = int(entry["poll_seconds"] or 3)
+        entry["experimental_controls"] = bool(entry.get("experimental_controls"))
         out.append(entry)
     if out:
         return out
@@ -427,6 +593,7 @@ def printer_list(cfg=None):
         entry["name"] = cfg.get("name") or cfg.get("host")
         entry["port"] = int(entry["port"] or DEFAULT_API_PORT)
         entry["poll_seconds"] = int(entry["poll_seconds"] or 3)
+        entry["experimental_controls"] = bool(entry.get("experimental_controls"))
         return [entry]
     return []
 
@@ -469,6 +636,7 @@ def save_printer(data):
         "serial": str(data.get("serial") or "").strip(),
         "check_code": str(data.get("check_code") or "").strip(),
         "poll_seconds": int(data.get("poll_seconds") or 3),
+        "experimental_controls": bool(data.get("experimental_controls")),
     }
     for index, entry in enumerate(entries):
         if entry["id"] == record["id"]:
@@ -507,7 +675,8 @@ def _mirror(entry):
     printer that is selected.
     """
     return {key: entry.get(key) for key in
-            ("host", "port", "serial", "check_code", "poll_seconds")}
+            ("host", "port", "serial", "check_code", "poll_seconds",
+             "experimental_controls")}
 
 
 def _default_settings():
@@ -517,6 +686,7 @@ def _default_settings():
         "serial": os.environ.get("FFC5_SERIAL", ""),
         "check_code": os.environ.get("FFC5_CHECK_CODE", ""),
         "poll_seconds": 3,
+        "experimental_controls": False,
     }
 
 def _read_stored(path):
@@ -592,9 +762,13 @@ def _normalize_layout(order):
             return None
         seen.add(item)
         out.append(item)
-    if len(out) != len(SECTION_IDS):
-        return None
-    return out
+    if set(out) == set(SECTION_IDS):
+        return out
+    # An order saved before the manual section existed is a complete order for
+    # the old set; append the new section rather than resetting the layout.
+    if set(out) == set(LEGACY_SECTION_IDS):
+        return out + ["manual"]
+    return None
 
 # --------------------------------------------------------------------------- #
 # OrcaSlicer's own printer preset — the same three values already live there
@@ -901,6 +1075,56 @@ class Creator5:
             "shutdownAfterTime": minutes,
         })
 
+    # -- Adventurer controls ------------------------------------------------ #
+
+    def set_temperatures(self, nozzle=None, bed=None):
+        """Set nozzle and/or bed targets with `temperatureCtl_cmd`."""
+        args = {}
+        if nozzle is not None:
+            args["rightNozzle"] = int(nozzle)
+        if bed is not None:
+            args["platform"] = int(bed)
+        if not args:
+            raise PrinterError("No temperature target given")
+        return self.control("temperatureCtl_cmd", args)
+
+    def set_speed(self, percent):
+        return self.control("printerCtl_cmd", {"speed": int(percent)})
+
+    def set_fans(self, part=None, aux=None):
+        args = {}
+        if part is not None:
+            args["coolingFan"] = int(part)
+        if aux is not None:
+            args["coolingLeftFan"] = int(aux)
+        if not args:
+            raise PrinterError("No fan target given")
+        return self.control("printerCtl_cmd", args)
+
+    def set_z_offset(self, offset):
+        return self.control("printerCtl_cmd",
+                            {"zAxisCompensation": round(float(offset), 2)})
+
+    def load_filament(self, slot):
+        return self.control("ms_cmd", {"slot": int(slot), "action": 0})
+
+    def unload_filament(self, slot):
+        return self.control("ms_cmd", {"slot": int(slot), "action": 1})
+
+    def home_axes(self):
+        """AD5X HTTP homing command; the 5M uses TCP instead."""
+        return self.control("homingCtrl_cmd")
+
+    def move_axis(self, axis, delta):
+        return self.control("moveCtrl_cmd", {"axis": axis, "delta": int(delta)})
+
+    def extrude(self, delta):
+        return self.control("extrudeCtrl_cmd", {"delta": int(delta)})
+
+    def clear_error(self, code):
+        return self.control("errorCodeCtrl_cmd",
+                            {"action": "clearErrorCode", "errorCode": code})
+
     def stream_ctrl(self, on):
         """Start or stop the printer's MJPEG server.
 
@@ -1143,7 +1367,7 @@ def _pick(d, *keys, default=None):
     return default
 
 
-def normalize_detail(d, preset=""):
+def normalize_detail(d, preset="", experimental=False):
     """Map raw firmware fields onto a stable shape for the tab."""
     if not isinstance(d, dict):
         return {}
@@ -1200,6 +1424,11 @@ def normalize_detail(d, preset=""):
     if not temps and _pick(d, "nozzleTemp") is not None:
         temps = [_pick(d, "nozzleTemp")]
         targets = [_pick(d, "nozzleTargetTemp")]
+    if not temps and _pick(d, "rightTemp") is not None:
+        # Adventurer firmware names the active nozzle's readings rightTemp /
+        # rightTargetTemp; the Creator 5 uses the nozzleTemps array.
+        temps = [_pick(d, "rightTemp")]
+        targets = [_pick(d, "rightTargetTemp")]
     nozzles = []
     for i, t in enumerate(temps):
         target = targets[i] if i < len(targets) else 0
@@ -1229,6 +1458,26 @@ def normalize_detail(d, preset=""):
             "grams": _num(slot.get("filamentWeight"), 0.0),
         })
 
+    family = model["family"]
+    device_confirmed = model["source"] == "device"
+    adventurer = family in ("adventurer5m", "ad5x")
+    adventurer_controls = adventurer and device_confirmed
+    capabilities = {
+        "monitor": family in ("creator", "adventurer5m", "ad5x"),
+        "creator_controls": family == "creator" and device_confirmed,
+        "device_file_catalog": family in ("creator", "adventurer5m", "ad5x"),
+        "device_file_preview": family in ("creator", "adventurer5m", "ad5x"),
+        # Adventurer job/light/maintenance/temperature/IFS controls are enabled
+        # after the device confirms the model. Motion and extrusion are a second
+        # tier: they require the per-printer experimental flag.
+        "adventurer_controls": adventurer_controls,
+        "adventurer_manual": adventurer_controls and bool(experimental),
+        "adventurer_clear": family == "ad5x" and device_confirmed,
+        "adventurer_ifs": adventurer_controls and bool(station.get("slotCnt")),
+        "adventurer_camera": False,
+        "printer_agent": (family == "creator" or adventurer) and device_confirmed,
+    }
+
     layer_total = int(job_metric(_pick(d, "targetPrintLayer"),
                                  high=100000))
 
@@ -1237,15 +1486,7 @@ def normalize_detail(d, preset=""):
         "model": model["display"],
         "family": model["family"],
         "model_source": model["source"],
-        "capabilities": {
-            "monitor": model["family"] in ("creator", "adventurer5m", "ad5x"),
-            "creator_controls": model["family"] == "creator" and model["source"] == "device",
-            # Adventurer operations are intentionally read-only until a matching
-            # device validates control, upload and print command contracts.
-            "device_file_catalog": model["family"] in ("creator", "adventurer5m", "ad5x"),
-            "device_file_preview": model["family"] in ("creator", "adventurer5m", "ad5x"),
-            "adventurer_controls": False,
-        },
+        "capabilities": capabilities,
         "active": active,
         "ip": _pick(d, "ipAddr", default=""),
         "name": _pick(d, "name", "machineName", default="Creator 5"),
@@ -1457,8 +1698,9 @@ class Runtime:
             with self.lock:
                 self.error = str(exc)
             return None, self.error
-        normalized = normalize_detail(detail)
-        if normalized.get("family") == "ad5x":
+        normalized = normalize_detail(detail,
+                                      experimental=bool(cfg.get("experimental_controls")))
+        if normalized.get("family") in ("ad5x", "adventurer5m"):
             self._refresh_homing_async(host)
         else:
             with self.lock:
@@ -1911,6 +2153,47 @@ PAGE = r"""
     <div class="small dim" id="mntnote" style="margin-top:6px"></div>
   </div>
 
+  <div class="card hidden" id="manualcard" data-section="manual">
+    <h3>Manual controls <span class="pill">motion: experimental</span></h3>
+    <div class="small dim" id="manualnote">
+      Adventurer motion, heat and filament controls. The printer must be idle;
+      jogging and extrusion need a confirmed home. Keep the machine attended.
+    </div>
+    <div class="grid2" style="margin-top:7px">
+      <label for="nozzleTarget">Nozzle target °C</label>
+      <input type="number" id="nozzleTarget" min="0" max="300" step="5" value="200">
+      <label for="bedTarget">Bed target °C</label>
+      <input type="number" id="bedTarget" min="0" max="120" step="5" value="60">
+    </div>
+    <div class="row" style="margin-top:7px">
+      <button id="bheat">Set temperatures</button>
+      <label class="small" for="speed" style="align-self:center">Speed %</label>
+      <input type="number" id="speed" min="50" max="500" step="10" value="100" style="width:90px">
+      <button id="bspeed">Set speed</button>
+    </div>
+    <div class="row" style="margin-top:7px">
+      <button id="bxm10">X −10</button><button id="bxp10">X +10</button>
+      <button id="bym10">Y −10</button><button id="byp10">Y +10</button>
+      <button id="bzm10">Z −10</button><button id="bzp10">Z +10</button>
+      <button id="bhome">Home</button>
+    </div>
+    <div class="row" style="margin-top:7px">
+      <button id="bextrude">Extrude 10 mm</button>
+      <button id="bretract">Retract 10 mm</button>
+      <button id="brelease">Release motors</button>
+    </div>
+    <div class="row" style="margin-top:7px">
+      <label class="small" for="ifsSlot" style="align-self:center">Filament slot</label>
+      <select id="ifsSlot">
+        <option value="1">1</option><option value="2">2</option>
+        <option value="3">3</option><option value="4">4</option>
+      </select>
+      <button id="bload">Load</button>
+      <button id="bunload">Unload</button>
+    </div>
+    <div class="small dim" id="manualstate" style="margin-top:6px"></div>
+  </div>
+
   <div class="card" data-section="chart">
     <h3>Temperatures &mdash; last 30 min</h3>
     <canvas id="chart" class="chart" width="600" height="120"></canvas>
@@ -1965,6 +2248,8 @@ PAGE = r"""
       <input type="text" id="code" placeholder="printer screen &rarr; Network">
       <label for="poll">Poll every (s)</label>
       <input type="number" id="poll" value="3" min="1" max="60">
+      <label for="experimental">Experimental Adventurer motion</label>
+      <input type="checkbox" id="experimental">
     </div>
     <div class="row" style="margin-top:9px">
       <button id="bsave" class="primary">Save &amp; test</button>
@@ -2063,8 +2348,9 @@ PAGE = r"""
   // localStorage so a reload does not put the printer connection panel back at
   // the bottom. Keep SECTIONS in step with data-section on each section: a
   // card, or the job/temperatures row, which moves as one unit.
-  var SECTIONS = ["job", "camera", "material", "maintenance",
+  var SECTIONS = ["job", "camera", "material", "maintenance", "manual",
                   "chart", "history", "sending", "files", "setup"];
+  var LEGACY_SECTIONS = SECTIONS.filter(function(s){ return s !== "manual"; });
   var LAYOUT_KEY="flashforge-c5.layout.v1";
   var layoutTouched = false;
   var dragSection = null;
@@ -2105,7 +2391,17 @@ PAGE = r"""
       seen[s] = true;
       out.push(s);
     }
-    return out.length === SECTIONS.length ? out : null;
+    if (out.length === SECTIONS.length) return out;
+    // A layout saved before the manual section existed is still complete for
+    // the old set; append the new section rather than resetting the user's order.
+    if (out.length === LEGACY_SECTIONS.length) {
+      var complete = true;
+      for (var j = 0; j < LEGACY_SECTIONS.length; j++) {
+        if (!seen[LEGACY_SECTIONS[j]]) { complete = false; break; }
+      }
+      if (complete) return out.concat(["manual"]);
+    }
+    return null;
   }
 
   function readOrder(){
@@ -2297,7 +2593,7 @@ PAGE = r"""
       home.className = "pill";
       home.textContent = homing && homing.homed === true ? "Homed" :
         (homing && homing.homed === false ? "Not homed" : "Homing: unknown");
-      home.title = homing && homing.error ? homing.error : "Read-only status from TCP 8899 (~M119).";
+      home.title = homing && homing.error ? homing.error : "Homing status from TCP 8899 (~M119).";
     } else {
       home.className = "pill hidden";
       home.textContent = "Homing: unknown";
@@ -2306,15 +2602,31 @@ PAGE = r"""
     $("pname").textContent = (s.model || "Unknown model") + " · " + (s.name || "FlashForge");
     $("pip").textContent   = s.ip || "—";
     $("pfw").textContent   = s.firmware ? ("fw " + s.firmware) : "—";
-    var creatorControls = s.family === "creator" && s.model_source === "device";
-    ["bpause", "bresume", "bcancel", "blight", "bclear", "bcam",
-     "blevel", "bshaper", "btimer"].forEach(function(id) {
+    var caps = s.capabilities || {};
+    var creatorControls = !!caps.creator_controls;
+    var adventurerControls = !!caps.adventurer_controls;
+    var fullControls = creatorControls || adventurerControls;
+    ["bpause", "bresume", "bcancel", "blight"].forEach(function(id) {
       var button = $(id);
-      button.disabled = !creatorControls;
-      button.title = creatorControls ? "" : "Unavailable: controls are not validated for this model.";
+      button.disabled = !fullControls;
+      button.title = fullControls ? "" : "Unavailable: controls are not confirmed for this model.";
+    });
+    $("bclear").disabled = !(creatorControls || caps.adventurer_clear);
+    $("bclear").title = (creatorControls || caps.adventurer_clear) ? "" :
+      "Clear platform is not confirmed for this model.";
+    $("bcam").disabled = !creatorControls;
+    $("bcam").title = creatorControls ? "" : "Camera is not validated for this model.";
+    ["blevel", "bshaper", "btimer"].forEach(function(id) {
+      var button = $(id);
+      button.disabled = !fullControls;
+      button.title = fullControls ? "" : "Unavailable: controls are not confirmed for this model.";
     });
     var st = s.status || "unknown";
-    if (!creatorControls) { st += " · read-only (unvalidated controls/send unavailable)"; }
+    if (!fullControls) { st += " · read-only (controls/send unavailable)"; }
+    else if (adventurerControls) {
+      st += caps.adventurer_manual ? " · Adventurer controls + experimental motion"
+                                  : " · Adventurer controls";
+    }
     var dot = $("dot");
     dot.className = "dot " + (s.active ? "busy" : "ok");
     $("stt").textContent = st;
@@ -2361,6 +2673,7 @@ PAGE = r"""
     state.spools = s.spools || [];
     paintSpools();
     paintMaintenance(s);
+    paintManual(s, homing);
   }
 
   // The maintenance card mirrors the printer's own auto-shutdown setting rather
@@ -2368,8 +2681,10 @@ PAGE = r"""
   // shaping move the gantry, which the firmware only allows when idle.
   function paintMaintenance(s){
     var busy = !!s.active;
-    $("blevel").disabled = busy;
-    $("bshaper").disabled = busy;
+    var allowed = !!(s.capabilities &&
+                     (s.capabilities.creator_controls || s.capabilities.adventurer_controls));
+    $("blevel").disabled = busy || !allowed;
+    $("bshaper").disabled = busy || !allowed;
     var key = (s.auto_shutdown || "") + ":" + (s.auto_shutdown_time || 0);
     if (key === state.maint) { return; }
     state.maint = key;
@@ -2383,6 +2698,33 @@ PAGE = r"""
     } else {
       $("mntnote").textContent = "";
     }
+  }
+
+  function paintManual(s, homing){
+    var card = $("manualcard");
+    if (!card) { return; }
+    var on = !!(s.capabilities && s.capabilities.adventurer_controls);
+    card.className = on ? "" : "hidden";
+    if (!on) { return; }
+    var idle = !s.active && ["ready", "idle", ""].indexOf(
+      String(s.status || "").toLowerCase()) >= 0;
+    var homed = !!(homing && homing.homed === true);
+    var manual = !!(s.capabilities && s.capabilities.adventurer_manual);
+    var ifs = !!(s.capabilities && s.capabilities.adventurer_ifs);
+    $("bheat").disabled = !idle;
+    $("bspeed").disabled = false;
+    $("bhome").disabled = !idle || !manual;
+    ["bxm10", "bxp10", "bym10", "byp10", "bzm10", "bzp10",
+     "bextrude", "bretract"].forEach(function(id) {
+      $(id).disabled = !idle || !homed || !manual;
+    });
+    $("brelease").disabled = !idle || !homed || !manual || s.family !== "adventurer5m";
+    $("bload").disabled = !idle || !ifs;
+    $("bunload").disabled = !idle || !ifs;
+    $("manualstate").textContent = !idle
+      ? "Locked: the printer must be idle."
+      : (!manual ? "Experimental motion is off; heat, speed and filament controls are available."
+                 : (!homed ? "Home the printer before jogging or extruding." : "Ready."));
   }
 
   function paintChart(samples){
@@ -2495,7 +2837,11 @@ PAGE = r"""
     var st = state.status || {};
     var adventurer = st.family === "adventurer5m" || st.family === "ad5x";
     $("filesnote").textContent = adventurer
-      ? "Read-only catalogue for " + (st.model || "this Adventurer") + ": previews and printer-reported metadata are available. Print/reprint, upload, delete and controls are disabled until their device command contracts are validated."
+      ? (caps.adventurer_controls
+         ? "Adventurer controls are enabled for " + (st.model || "this printer") +
+           ": previews, reprint and upload are available; motion and extrusion need the experimental flag."
+         : "Read-only catalogue for " + (st.model || "this Adventurer") +
+           ": previews and printer-reported metadata are available; controls are disabled.")
       : "";
     $("filesnote").style.display = adventurer ? "block" : "none";
     if (error) {
@@ -2529,6 +2875,7 @@ PAGE = r"""
       if (d.totalFilamentWeight) {
         bits.push(Number(d.totalFilamentWeight).toFixed(1) + " g");
       }
+      var canReprint = !!(caps.creator_controls || caps.adventurer_controls);
       out += '<div class="frow"><div class="fname">' + esc(name) +
              '<div class="fmeta">' + (bits.length ? esc(bits.join(" \u00b7 "))
                                                   : "stored on printer") +
@@ -2536,7 +2883,7 @@ PAGE = r"""
              (canPreview ? '<button data-preview="' + esc(name) + '">Preview</button>' :
                            '<button disabled title="Unavailable for this model">Preview</button>') +
              '<button data-reprint="' + esc(name) + '"' +
-             ((state.status || {}).family === "creator" && (state.status || {}).model_source === "device" ? "" : " disabled title=\"Unavailable: model not device-confirmed for Creator 5 controls\"") +
+             (canReprint ? "" : " disabled title=\"Unavailable: controls are not confirmed for this model\"") +
              '>Reprint</button>' +
              '</div></div>';
     }
@@ -2607,6 +2954,7 @@ PAGE = r"""
     $("serial").value = cfg.serial || "";
     $("code").value   = cfg.check_code || "";
     $("poll").value   = cfg.poll_seconds || 3;
+    $("experimental").checked = !!cfg.experimental_controls;
     // Say where the values came from. A panel that fills itself in silently is
     // indistinguishable from one the user already filled, and the serial number
     // is exactly the field people lose track of.
@@ -2663,7 +3011,8 @@ PAGE = r"""
              port: Number($("port").value) || 8898,
              serial: $("serial").value.trim(),
              check_code: $("code").value.trim(),
-             poll_seconds: Number($("poll").value) || 3 });
+             poll_seconds: Number($("poll").value) || 3,
+             experimental_controls: $("experimental").checked });
     });
 
     // The same three values usually already exist in OrcaSlicer's own printer
@@ -2700,6 +3049,35 @@ PAGE = r"""
     $("btimer").addEventListener("click", function(){
       post({ type: "maintenance", kind: "timer",
              minutes: Number($("timer").value) || 0 }); });
+
+    function manual(payload){
+      post(Object.assign({ type: "manual" }, payload));
+    }
+    $("bheat").addEventListener("click", function(){
+      manual({ action: "heat", nozzle: $("nozzleTarget").value,
+               bed: $("bedTarget").value });
+    });
+    $("bspeed").addEventListener("click", function(){
+      manual({ action: "speed", percent: Number($("speed").value) || 100 });
+    });
+    $("bhome").addEventListener("click", function(){ manual({ action: "home" }); });
+    [["bxm10", "X", -10], ["bxp10", "X", 10],
+     ["bym10", "Y", -10], ["byp10", "Y", 10],
+     ["bzm10", "Z", -10], ["bzp10", "Z", 10]].forEach(function(row){
+      $(row[0]).addEventListener("click", function(){
+        manual({ action: "move", axis: row[1], delta: row[2] });
+      });
+    });
+    $("bextrude").addEventListener("click", function(){
+      manual({ action: "extrude", delta: 10 }); });
+    $("bretract").addEventListener("click", function(){
+      manual({ action: "extrude", delta: -10 }); });
+    $("brelease").addEventListener("click", function(){
+      manual({ action: "release" }); });
+    $("bload").addEventListener("click", function(){
+      manual({ action: "load", slot: Number($("ifsSlot").value) || 1 }); });
+    $("bunload").addEventListener("click", function(){
+      manual({ action: "unload", slot: Number($("ifsSlot").value) || 1 }); });
 
     // The camera is a toggle: the printer's MJPEG server holds a single client,
     // so there is nothing to switch *to* while it is already running.
@@ -2857,6 +3235,7 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
                 "preview": self._preview,
                 "reprint": self._reprint,
                 "control": self._control,
+                "manual": self._manual,
                 "job_status": self._job_status,
                 "maintenance": self._maintenance,
                 "history": self._history,
@@ -2869,12 +3248,23 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
                 "save_layout": self._save_layout,
             }.get(kind)
             if handler:
-                if kind in ("reprint", "control", "maintenance", "camera_on"):
-                    model = detect_model(RUNTIME.client().detail(), preset_model_name())
-                    if model["family"] != "creator" or model["source"] != "device":
+                if kind in ("reprint", "control", "maintenance", "camera_on", "manual"):
+                    detail = RUNTIME.client().detail()
+                    model = detect_model(detail, preset_model_name())
+                    normalized = normalize_detail(
+                        detail,
+                        experimental=bool(load_settings().get("experimental_controls")))
+                    caps = normalized.get("capabilities") or {}
+                    if kind == "camera_on":
+                        allowed = caps.get("creator_controls")
+                    elif kind == "manual":
+                        allowed = caps.get("adventurer_manual")
+                    else:
+                        allowed = caps.get("creator_controls") or caps.get("adventurer_controls")
+                    if not allowed:
                         self.post_message({"type": "log", "message":
-                            f"{model['display']} is in read-only mode in this build; "
-                            "Creator 5 controls are blocked for safety."})
+                            f"{model['display']} does not allow this action; "
+                            "the device has not confirmed the required capability."})
                         return
                 handler(msg)
         except PrinterError as exc:
@@ -3132,6 +3522,7 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
             "serial": (msg.get("serial") or "").strip(),
             "check_code": (msg.get("check_code") or "").strip(),
             "poll_seconds": int(msg.get("poll_seconds") or 3),
+            "experimental_controls": bool(msg.get("experimental_controls")),
         })
         if not ok:
             self.post_message({"type": "error",
@@ -3228,8 +3619,205 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
 
         RUNTIME.start_job(work, "Reprinting…")
 
+    def _manual(self, msg):
+        """Adventurer job-adjacent controls.
+
+        Tier 1 (heat, speed, IFS load/unload, home) follows a device-confirmed
+        Adventurer. Tier 2 (jog, extrusion, motor release) additionally requires
+        the per-printer experimental flag.
+        """
+        action = str(msg.get("action") or "")
+        with RUNTIME.lock:
+            status = dict(RUNTIME.status or {})
+        caps = status.get("capabilities") or {}
+        family = status.get("family")
+        state = str(status.get("status") or "").lower()
+        idle = not status.get("active") and state not in BUSY_STATES
+        client = RUNTIME.client()
+        host = (RUNTIME.config().get("host") or "")
+
+        def require_idle():
+            if not idle:
+                raise PrinterError("The printer must be idle for this command.")
+
+        def require_manual():
+            if not caps.get("adventurer_manual"):
+                raise PrinterError(
+                    "Manual motion is off. Enable experimental Adventurer "
+                    "controls for this printer first.")
+
+        def require_homed():
+            if RUNTIME.homing_snapshot().get("homed") is not True:
+                raise PrinterError(
+                    "The printer has not confirmed homing. Press Home first.")
+
+        def require_ad5x_manual():
+            if family != "ad5x":
+                return
+            match = re.match(r"(?:AD5X-)?v?(\d+)\.(\d+)\.(\d+)",
+                             str(status.get("firmware") or ""), re.I)
+            if not match or tuple(map(int, match.groups())) < (1, 1, 6):
+                raise PrinterError(
+                    "AD5X manual motion needs firmware 1.1.6 or newer.")
+
+        try:
+            if action == "heat":
+                nozzle = msg.get("nozzle")
+                bed = msg.get("bed")
+                nozzle = None if nozzle in (None, "") else max(0, min(300, int(float(nozzle))))
+                bed = None if bed in (None, "") else max(0, min(120, int(float(bed))))
+                if nozzle is None and bed is None:
+                    raise PrinterError("Set a nozzle or bed temperature first.")
+                require_idle()
+
+                def verify_temps(detail):
+                    if nozzle is not None:
+                        target = detail.get("rightTargetTemp")
+                        if target is None:
+                            targets = detail.get("nozzleTargetTemps") or []
+                            target = targets[0] if targets else None
+                        if target is None or abs(_num(target) - nozzle) > 1:
+                            return False
+                    if bed is not None:
+                        target = detail.get("platTargetTemp")
+                        if target is None or abs(_num(target) - bed) > 1:
+                            return False
+                    return True
+
+                args = {}
+                if nozzle is not None:
+                    args["rightNozzle"] = nozzle
+                if bed is not None:
+                    args["platform"] = bed
+                ok, detail, how = control_checked(client, "temperatureCtl_cmd",
+                                                  args, verify_temps)
+                if not ok:
+                    # The HTTP command is documented but can be a no-op on
+                    # some firmware; the TCP setpoint is the documented fallback.
+                    tcp = AdventurerTCP(host)
+                    if nozzle is not None:
+                        tcp.set_nozzle(nozzle)
+                    if bed is not None:
+                        tcp.set_bed(bed)
+                    how = "tcp"
+                self.post_message({"type": "log",
+                                   "message": f"Temperature target set ({how})."})
+            elif action == "speed":
+                pct = max(50, min(500, int(float(msg.get("percent") or 100))))
+                client.set_speed(pct)
+                self.post_message({"type": "log",
+                                   "message": f"Print speed command sent ({pct}%)."})
+            elif action in ("load", "unload"):
+                require_idle()
+                if not caps.get("adventurer_ifs"):
+                    raise PrinterError("This printer does not report a material station.")
+                slot = int(float(msg.get("slot") or 1))
+                if not 1 <= slot <= 4:
+                    raise PrinterError("Filament slot must be 1 to 4.")
+                if action == "load":
+                    client.load_filament(slot)
+                    done = f"Loading filament from slot {slot}."
+                else:
+                    client.unload_filament(slot)
+                    done = f"Unloading filament from slot {slot}."
+                self.post_message({"type": "log", "message": done})
+            elif action == "home":
+                require_manual()
+                if family == "adventurer5m":
+                    if not ADVENTURER_MOTION_LOCK.acquire(blocking=False):
+                        raise PrinterError("A manual motion is already running.")
+                    self.post_message({"type": "log", "message": "Homing…"})
+
+                    def home_work():
+                        try:
+                            result = AdventurerTCP(host).home()
+                            self.post_message({"type": "log", "message": result})
+                        except PrinterError as exc:
+                            self.post_message({"type": "error", "message": str(exc)})
+                        finally:
+                            ADVENTURER_MOTION_LOCK.release()
+                            with RUNTIME.lock:
+                                RUNTIME._homing_checked = 0.0
+                            self._status({})
+                    threading.Thread(target=home_work, name="ffc5-home",
+                                     daemon=True).start()
+                    return
+                require_idle()
+                client.home_axes()
+                with RUNTIME.lock:
+                    RUNTIME._homing_checked = 0.0
+                self.post_message({"type": "log", "message": "Homing started."})
+            elif action == "move":
+                require_manual()
+                require_idle()
+                require_homed()
+                require_ad5x_manual()
+                axis = str(msg.get("axis") or "").upper()
+                delta = int(float(msg.get("delta") or 0))
+                if axis not in "XYZ" or delta == 0 or abs(delta) > 50:
+                    raise PrinterError("Choose an axis and a move of 1–50 mm.")
+                if not ADVENTURER_MOTION_LOCK.acquire(blocking=False):
+                    raise PrinterError("A manual motion is already running.")
+                try:
+                    if family == "adventurer5m":
+                        result = AdventurerTCP(host).move(axis, delta, family)
+                    else:
+                        client.move_axis(axis, delta)
+                        result = f"{axis} move sent."
+                    self.post_message({"type": "log", "message": result})
+                finally:
+                    ADVENTURER_MOTION_LOCK.release()
+            elif action == "extrude":
+                require_manual()
+                require_idle()
+                require_ad5x_manual()
+                delta = int(float(msg.get("delta") or 0))
+                if delta == 0 or abs(delta) > 50:
+                    raise PrinterError("Extrusion must be 1–50 mm.")
+                hot = 0.0
+                for nozzle in status.get("nozzles") or []:
+                    hot = max(hot, _num(nozzle.get("temp"), 0.0))
+                if hot < 180:
+                    raise PrinterError("Heat the nozzle to at least 180 °C first.")
+                if not ADVENTURER_MOTION_LOCK.acquire(blocking=False):
+                    raise PrinterError("A manual motion is already running.")
+                try:
+                    if family == "adventurer5m":
+                        result = AdventurerTCP(host).extrude(delta)
+                    else:
+                        client.extrude(delta)
+                        result = "Extrusion sent."
+                    self.post_message({"type": "log", "message": result})
+                finally:
+                    ADVENTURER_MOTION_LOCK.release()
+            elif action == "release":
+                require_manual()
+                require_idle()
+                if family != "adventurer5m":
+                    raise PrinterError("Motor release is only available on the 5M.")
+                if not ADVENTURER_MOTION_LOCK.acquire(blocking=False):
+                    raise PrinterError("A manual motion is already running.")
+                try:
+                    result = AdventurerTCP(host).release()
+                    self.post_message({"type": "log", "message": result})
+                finally:
+                    ADVENTURER_MOTION_LOCK.release()
+            else:
+                raise PrinterError(f"Unknown manual action {action}.")
+        except (PrinterError, ValueError) as exc:
+            self.post_message({"type": "error", "message": str(exc)})
+        self._status({})
+
     def _control(self, msg):
         action = msg.get("action")
+        with RUNTIME.lock:
+            status = dict(RUNTIME.status or {})
+        caps = status.get("capabilities") or {}
+        if action == "clear" and not (caps.get("creator_controls")
+                                      or caps.get("adventurer_clear")):
+            self.post_message({"type": "log", "message":
+                               "Clear platform is not available for this model."})
+            return
 
         def verify_pause(d):
             return str(d.get("status", "")).lower() == "paused"
@@ -3361,8 +3949,8 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
 
     def get_agent_info(self):
         return orca.printer_agent.AgentInfo(
-            AGENT_ID, "FlashForge Creator 5", "2.0.0",
-            "Creator 5 LAN controls plus Adventurer status and read-only file catalogue.")
+            AGENT_ID, "FlashForge Creator 5", "2.1.0",
+            "Creator 5 LAN controls plus Adventurer controls and file catalogue.")
 
     # -- host callbacks ----------------------------------------------------- #
 
@@ -3444,10 +4032,11 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
             try:
                 live_detail = client.detail(timeout=6)
                 model = detect_model(live_detail, preset_model_name())
-                if model["family"] != "creator" or model["source"] != "device":
+                if model["source"] != "device" or model["family"] not in (
+                        "creator", "adventurer5m", "ad5x"):
                     self._emit("local_connect", 1, getattr(params, "dev_id", host),
-                               f"{model['display']} is read-only in this build; "
-                               "printer-agent sending is disabled.")
+                               f"{model['display']} has not been confirmed by the "
+                               "device; printer-agent sending is disabled.")
                     return -1
             except PrinterError as exc:
                 self._emit("local_connect", 1, getattr(params, "dev_id", host), str(exc))
@@ -3475,7 +4064,7 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
             param = ((payload or {}).get("print") or {}).get("param") or ""
             client = self._client(dev_id)
             if command in ("gcode_line", "set_bed_temp", "pause", "resume", "stop"):
-                self._require_creator(client)
+                self._require_supported(client)
             if command == "gcode_line" and param:
                 for line in str(param).splitlines():
                     line = line.strip()
@@ -3516,12 +4105,13 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
             or cfg.get("check_code") or ""
         return Creator5(host, cfg.get("serial") or "", code, port)
 
-    def _require_creator(self, client=None):
+    def _require_supported(self, client=None):
         client = client or self._client()
         model = detect_model(client.detail(timeout=6), preset_model_name())
-        if model["family"] != "creator" or model["source"] != "device":
-            raise PrinterError(f"{model['display']} is read-only in this build; "
-                               "Creator 5 agent actions are blocked.")
+        if model["source"] != "device" or model["family"] not in (
+                "creator", "adventurer5m", "ad5x"):
+            raise PrinterError(f"{model['display']} has not been confirmed by the "
+                               "device; printer-agent actions are blocked.")
         return client
 
     # -- jobs --------------------------------------------------------------- #
@@ -3536,7 +4126,7 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
             if getattr(params, "project_name", "") == "verify_job":
                 client.detail(timeout=6)
                 return 0
-            self._require_creator(client)
+            self._require_supported(client)
             if update_fn:
                 update_fn(1, 0, "Uploading to the Creator 5")
             send_path, _ = unwrap_for_printer(filename)
@@ -3555,7 +4145,7 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
     def start_local_print(self, params, update_fn, cancel_fn):
         """Print a sliced file over LAN: upload it, then start it."""
         try:
-            client = self._require_creator(self._client())
+            client = self._require_supported(self._client())
             filename = getattr(params, "filename", "")
             if not filename or not os.path.exists(filename):
                 return -1
@@ -3586,7 +4176,7 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
     def start_sdcard_print(self, params, update_fn, cancel_fn):
         """Print a file that is already on the printer."""
         try:
-            client = self._require_creator(self._client())
+            client = self._require_supported(self._client())
             filename = getattr(params, "filename", "")
             if not filename:
                 return -1

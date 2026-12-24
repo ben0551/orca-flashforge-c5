@@ -13,7 +13,7 @@ one plugin.
 | 1 | Plugin file carries a target-OS suffix — `any` for a pure Python plugin | Done: `flashforge-c5_any.py` |
 | 2 | A `LICENSE` file at the repo root | Done: MIT |
 | 3 | `.py` only, no binaries/archives/symlinks in the upload | Done: one `.py` each |
-| 4 | Release tag is a semantic version greater than the one listed | `v2.0.0` source version; the release workflow handles tags |
+| 4 | Release tag is a semantic version greater than the one listed | `v2.1.0` source version; the release workflow handles tags |
 | 5 | Repo connected in the portal: **Plugins → Shared → the plugin → Edit plugin → GitHub publishing** → `ben0551/orca-flashforge-c5` → Connect | Not yet — manual step, needs your login |
 | 6 | Portal metadata filled: compatible OrcaSlicer version, supported OS, tags | Not yet — set in the portal, once per listing |
 | 7 | Listing icon uploaded (set in the portal, not in plugin metadata) | Ready: `icon.png` (512), `icon-256.png`, `icon-128.png` |
@@ -70,9 +70,10 @@ page.
 > to it or show its status. This plugin talks to the printer's own local API on
 > port 8898 instead: a FlashForge C5 tab with live status, temperatures, the
 > 4-slot material station, job control, and files with previews and reprint, plus
-> a Creator 5 printer agent. Adventurer 5M / 5M Pro / AD5X are read-only: status,
-> temperatures, stored-file catalogue with previews, and an AD5X homing indicator.
-> Their controls and sends are blocked, and this support has not been hardware-tested.
+> a Creator 5 printer agent. Adventurer 5M / 5M Pro / AD5X get status, job,
+> light, maintenance, temperature, IFS, file/reprint and send controls; manual
+> jog/home/extrusion is opt-in behind an experimental flag. These commands are
+> documented but not hardware-validated; keep the printer attended.
 
 **Long description**
 
@@ -111,13 +112,14 @@ page.
 >   garbage.
 >
 > **Model support.** Creator 5 / 5 Pro retains full controls and printer-agent
-> sending. Adventurer 5M / 5M Pro / AD5X are read-only: status, temperatures,
-> job readings, local history, the stored-file catalogue with local filtering
-> and previews, and, on AD5X, a read-only homing indicator over TCP 8899. All
-> control and send paths are blocked; this Adventurer support has not been
-> hardware-tested. The device report must confirm Creator-family identity before
-> Creator controls are enabled, so a stale OrcaSlicer preset cannot authorize
-> them by itself.
+> sending. Adventurer 5M / 5M Pro / AD5X get the first control tier after the
+> device confirms the model: status, temperatures, job control, light,
+> maintenance, temperature setpoints, IFS load/unload, stored-file catalogue
+> with previews, reprint and printer-agent send/print. Manual jog, home,
+> extrusion and motor release are a second tier behind a per-printer
+> experimental flag. The commands are documented but have not been
+> hardware-validated. The device report must confirm the model before controls
+> are enabled, so a stale OrcaSlicer preset cannot authorize them by itself.
 >
 > **What this plugin reads, in the terms a security review asks for it.** Exactly
 > four keys, and no others: the printer's address, its serial number, its LAN check

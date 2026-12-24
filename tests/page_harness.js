@@ -366,21 +366,46 @@ must("a live job paints progress, layer and timings", () => {
   assert(byId["jrem"].textContent === "15m 0s", "remaining: " + byId["jrem"].textContent);
   assert(byId["dot"].className === "dot busy", "status dot: " + byId["dot"].className);
   assert(byId["pname"].textContent === "Creator 5 Pro · Creator 5 Pro", "detected model and printer name");
-  deliver({ type: "state", status: Object.assign({}, STATES.live,
-            { family: "adventurer5m", model: "Adventurer 5M Pro" }) });
-  assert(byId["bpause"].disabled === true, "Creator control not disabled for Adventurer");
-  assert(byId["stt"].textContent.indexOf("read-only") >= 0,
-         "read-only reason not visible: " + byId["stt"].textContent);
+  const adv = Object.assign({}, STATES.live, {
+    family: "adventurer5m", model: "Adventurer 5M Pro",
+    active: false, status: "ready",
+    capabilities: { creator_controls: false, adventurer_controls: true,
+                    adventurer_manual: false, adventurer_clear: false,
+                    adventurer_camera: false, device_file_catalog: true,
+                    device_file_preview: true }
+  });
+  deliver({ type: "state", status: adv });
+  assert(byId["bpause"].disabled === false, "Adventurer control not enabled");
+  assert(byId["stt"].textContent.indexOf("Adventurer controls") >= 0,
+         "Adventurer control reason not visible: " + byId["stt"].textContent);
+  assert(byId["bclear"].disabled === true, "5M clear platform should stay disabled");
+  assert(byId["bcam"].disabled === true, "Adventurer camera should stay disabled");
+  assert(byId["manualcard"].className.indexOf("hidden") < 0,
+         "Tier 1 controls should show the manual card");
+  assert(byId["bheat"].disabled === false, "Tier 1 heat should be available");
+  assert(byId["bxm10"].disabled === true, "jog should stay off without the experimental flag");
+  assert(byId["bhome"].disabled === true, "home should stay off without the experimental flag");
   deliver({ type: "state", status: STATES.live });
 });
-must("AD5X homing chip shows only read-only reported state", () => {
-  const ad5x = Object.assign({}, STATES.live, { family: "ad5x", model: "AD5X" });
+must("AD5X shows homing and unlocks the manual tier", () => {
+  const ad5x = Object.assign({}, STATES.live, {
+    family: "ad5x", model: "AD5X", active: false, status: "ready",
+    capabilities: { creator_controls: false, adventurer_controls: true,
+                    adventurer_manual: true, adventurer_clear: true,
+                    adventurer_camera: false, device_file_catalog: true,
+                    device_file_preview: true }
+  });
   deliver({ type: "state", status: ad5x, homing: { homed: true } });
   assert(byId["homeState"].className === "pill" && byId["homeState"].textContent === "Homed",
          "homed state not rendered: " + byId["homeState"].textContent);
-  assert(byId["bpause"].disabled === true, "AD5X control unexpectedly enabled");
+  assert(byId["bpause"].disabled === false, "AD5X control unexpectedly disabled");
+  assert(byId["bclear"].disabled === false, "AD5X clear platform should be enabled");
+  assert(byId["manualcard"].className.indexOf("hidden") < 0,
+         "manual card hidden with the experimental flag");
+  assert(byId["bxm10"].disabled === false, "jog disabled while idle and homed");
   deliver({ type: "state", status: ad5x, homing: { homed: false } });
   assert(byId["homeState"].textContent === "Not homed", "not-homed state missing");
+  assert(byId["bxm10"].disabled === true, "jog enabled without a confirmed home");
   deliver({ type: "state", status: ad5x, homing: { homed: null, error: "timeout" } });
   assert(byId["homeState"].textContent === "Homing: unknown", "error was presented as a state");
   deliver({ type: "state", status: STATES.live });
@@ -511,7 +536,11 @@ must("Adventurer file browsing is read-only but previews remain available", () =
   deliver({ type: "state", last_slice: null,
             status: Object.assign({}, STATES.idle, {
               family: "adventurer5m", model: "Adventurer 5M Pro",
-              model_source: "device", active: false }) });
+              model_source: "device", active: false,
+              capabilities: { creator_controls: false, adventurer_controls: false,
+                              adventurer_manual: false, adventurer_clear: false,
+                              adventurer_camera: false, device_file_catalog: true,
+                              device_file_preview: true } }) });
   byId["files"]._clicks = [];
   deliver({ type: "files", files: ["adventure.gcode", "case.gcode"], detail: [] });
   assert(byId["filesnote"].textContent.includes("Read-only catalogue for Adventurer 5M Pro"),
@@ -528,6 +557,23 @@ must("Adventurer file browsing is read-only but previews remain available", () =
          && byId["files"].innerHTML.includes("case.gcode")
          && !byId["files"].innerHTML.includes("adventure.gcode"),
          "local file filter did not select matching row: " + byId["files"].innerHTML);
+});
+must("a control-enabled Adventurer can reprint from the file list", () => {
+  deliver({ type: "state", last_slice: null,
+            status: Object.assign({}, STATES.idle, {
+              family: "adventurer5m", model: "Adventurer 5M Pro",
+              model_source: "device", active: false,
+              capabilities: { creator_controls: false, adventurer_controls: true,
+                              adventurer_manual: false, adventurer_clear: false,
+                              adventurer_camera: false, device_file_catalog: true,
+                              device_file_preview: true } }) });
+  deliver({ type: "files", files: ["adventure.gcode"], detail: [] });
+  assert(byId["filesnote"].textContent.includes("Adventurer controls are enabled"),
+         byId["filesnote"].textContent);
+  assert(!/data-reprint=\"adventure\.gcode\"[^>]*disabled/.test(byId["files"].innerHTML),
+         "reprint was left disabled for a control-enabled Adventurer");
+  byId["filesearch"].value = "";
+  byId["filesearch"].dispatch("input");
 });
 
 must("a returned preview is shown against its filename", () => {

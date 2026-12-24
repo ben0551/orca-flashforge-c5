@@ -250,6 +250,23 @@ def make_handler(printer):
                         on = args.get("automaticShutdown") == "open"
                         printer.set(autoShutdown="open" if on else "close",
                                     autoShutdownTime=args.get("shutdownAfterTime") or 0)
+                    elif cmd == "temperatureCtl_cmd":
+                        if "rightNozzle" in args:
+                            targets = list(printer.state.get("nozzleTargetTemps")
+                                           or [0, 0, 0, 0])
+                            targets[0] = args["rightNozzle"]
+                            printer.set(nozzleTargetTemps=targets,
+                                        rightTargetTemp=args["rightNozzle"])
+                        if "platform" in args:
+                            printer.set(platTargetTemp=args["platform"])
+                    elif cmd == "printerCtl_cmd":
+                        if "speed" in args:
+                            printer.set(printSpeedAdjust=args["speed"])
+                    elif cmd == "ms_cmd":
+                        pass
+                    elif cmd in ("moveCtrl_cmd", "extrudeCtrl_cmd",
+                                 "homingCtrl_cmd", "errorCodeCtrl_cmd"):
+                        pass
                 self._json({"code": 0, "message": "Success"})
                 return
 

@@ -201,25 +201,162 @@ def main():
             check("the printer file list comes back",
                   tab.latest("files") is not None)
 
-            # Exercise family classification against raw mock firmware replies,
-            # and ensure Creator-only actions never reach an Adventurer device.
+            # Exercise family classification against raw mock firmware replies.
+            # A device-confirmed Adventurer gets the first control tier; an
+            # unknown device stays fail-closed.
             printer.set(name="Adventurer 5M Pro", model="Adventurer 5M Pro")
             tab.send({"type": "status"})
             adventurer_state = tab.latest("state")["status"]
             control_count = len(printer.controls)
-            tab.send({"type": "control", "command": "pause"})
-            check("raw Adventurer status is identified as read-only",
+            tab.send({"type": "control", "action": "pause"})
+            check("raw Adventurer status is identified as a control-capable family",
                   adventurer_state["family"] == "adventurer5m"
-                  and adventurer_state["model"] == "Adventurer 5M Pro")
-            check("Adventurer control is blocked before printer command",
-                  len(printer.controls) == control_count
-                  and "read-only mode" in (tab.latest("log") or {}).get("message", ""))
+                  and adventurer_state["model"] == "Adventurer 5M Pro"
+                  and adventurer_state["capabilities"]["adventurer_controls"] is True
+                  and adventurer_state["capabilities"]["adventurer_manual"] is False)
+            payload = printer.controls[-1]["payload"]
+            check("Adventurer job control reaches the printer",
+                  len(printer.controls) >= control_count + 1
+                  and payload["cmd"] == "jobCtl_cmd"
+                  and (payload.get("action") == "pause"
+                       or (payload.get("args") or {}).get("action") == "pause"),
+                  str(printer.controls[control_count:] if printer.controls else []))
             printer.set(name="Mystery FlashForge", model="Mystery FlashForge")
             tab.send({"type": "status"})
             unknown_controls = len(printer.controls)
-            tab.send({"type": "control", "command": "pause"})
+            tab.send({"type": "control", "action": "pause"})
             check("unknown device is fail-closed for control",
                   len(printer.controls) == unknown_controls)
+
+            # --- Adventurer control tiers ---------------------------------
+            # Tier 1 is enabled by device confirmation; Tier 2 needs the
+            # per-printer experimental flag.
+            plugin.RUNTIME.entry["experimental_controls"] = False
+            plugin.save_settings({"experimental_controls": False})
+            printer.set(name="AD5X", model="AD5X", status="ready",
+                        nozzleTemps=[200.0, 0.0, 0.0, 0.0],
+                        nozzleTargetTemps=[200.0, 0.0, 0.0, 0.0],
+                        platTargetTemp=0.0)
+            tab.send({"type": "status"})
+            adv = tab.latest("state")["status"]
+            check("Adventurer controls are on while manual motion stays off",
+                  adv["capabilities"]["adventurer_controls"] is True
+                  and adv["capabilities"]["adventurer_manual"] is False
+                  and adv["capabilities"]["adventurer_clear"] is True)
+            before_manual = len(printer.controls)
+            tab.send({"type": "manual", "action": "move", "axis": "X", "delta": 10})
+            check("manual motion is refused without the experimental flag",
+                  len(printer.controls) == before_manual)
+
+            plugin.RUNTIME.entry["experimental_controls"] = True
+            plugin.save_settings({"experimental_controls": True})
+            plugin.RUNTIME.homing = {"homed": True}
+            tab.send({"type": "status"})
+            adv = tab.latest("state")["status"]
+            check("the experimental flag exposes manual controls",
+                  adv["capabilities"]["adventurer_manual"] is True)
+
+            before = len(printer.controls)
+            tab.send({"type": "manual", "action": "heat", "nozzle": 220, "bed": 60})
+            sent = [c["payload"] for c in printer.controls[before:]]
+            check("heat sends temperatureCtl_cmd with both targets",
+                  any(p.get("cmd") == "temperatureCtl_cmd"
+                      and (p.get("args") or {}).get("rightNozzle") == 220
+                      and (p.get("args") or {}).get("platform") == 60
+                      for p in sent), str(sent))
+            before = len(printer.controls)
+            tab.send({"type": "manual", "action": "load", "slot": 2})
+            sent = [c["payload"] for c in printer.controls[before:]]
+            check("IFS load sends ms_cmd with the 1-based slot",
+                  any(p.get("cmd") == "ms_cmd"
+                      and (p.get("args") or {}).get("slot") == 2
+                      and (p.get("args") or {}).get("action") == 0
+                      for p in sent), str(sent))
+            before = len(printer.controls)
+            tab.send({"type": "manual", "action": "speed", "percent": 150})
+            sent = [c["payload"] for c in printer.controls[before:]]
+            check("speed sends printerCtl_cmd",
+                  any(p.get("cmd") == "printerCtl_cmd"
+                      and (p.get("args") or {}).get("speed") == 150
+                      for p in sent), str(sent))
+            before = len(printer.controls)
+            tab.send({"type": "manual", "action": "move", "axis": "X", "delta": 10})
+            sent = [c["payload"] for c in printer.controls[before:]]
+            check("AD5X jog sends moveCtrl_cmd",
+                  any(p.get("cmd") == "moveCtrl_cmd"
+                      and (p.get("args") or {}).get("axis") == "X"
+                      and (p.get("args") or {}).get("delta") == 10
+                      for p in sent), str(sent))
+            before = len(printer.controls)
+            tab.send({"type": "manual", "action": "extrude", "delta": 10})
+            sent = [c["payload"] for c in printer.controls[before:]]
+            check("AD5X extrusion sends extrudeCtrl_cmd",
+                  any(p.get("cmd") == "extrudeCtrl_cmd"
+                      and (p.get("args") or {}).get("delta") == 10
+                      for p in sent), str(sent))
+            before = len(printer.controls)
+            tab.send({"type": "manual", "action": "home"})
+            sent = [c["payload"] for c in printer.controls[before:]]
+            check("AD5X home sends homingCtrl_cmd",
+                  any(p.get("cmd") == "homingCtrl_cmd" for p in sent), str(sent))
+
+            # The 5M motion path is TCP 8899. A fake socket exercises the
+            # session, idle check, bounds and extrusion guard without hardware.
+            class FakeTCPSocket:
+                def __init__(self):
+                    self.sent, self.buf = [], b""
+                    self.position = 10.0
+                def __enter__(self): return self
+                def __exit__(self, *args): pass
+                def settimeout(self, _timeout): pass
+                def sendall(self, data):
+                    code = data.decode("ascii").strip().lstrip("~")
+                    self.sent.append(code)
+                    replies = {
+                        "M601 S1": "CMD M601 Received.\nControl Success V2.1.\nok\n",
+                        "M119": "MachineStatus: READY\nMoveMode: READY\nok\n",
+                        "M114": f"X:{self.position:.3f} Y:20.000 Z:5.000\nok\n",
+                        "M105": "T0:200.0/200.0\nok\n",
+                    }
+                    self.buf = replies.get(code, "ok\n").encode("ascii")
+                def recv(self, size):
+                    out, self.buf = self.buf[:size], self.buf[size:]
+                    return out
+
+            fake = FakeTCPSocket()
+            original_connect = plugin.socket.create_connection
+            plugin.socket.create_connection = lambda *a, **k: fake
+            try:
+                tcp = plugin.AdventurerTCP("127.0.0.1")
+                check("5M jog reaches a bounded G1", "X move sent" in
+                      tcp.move("X", 10, "adventurer5m")
+                      and "G1 X20.000 F300" in fake.sent, str(fake.sent))
+                try:
+                    tcp.move("X", 200, "adventurer5m")
+                except plugin.PrinterError as exc:
+                    bounded = "outside" in str(exc) or "between 1 and 50" in str(exc)
+                else:
+                    bounded = False
+                check("5M jog outside the travel envelope is refused", bounded)
+                fake.position = 105.0
+                try:
+                    tcp.move("X", 10, "adventurer5m")
+                except plugin.PrinterError as exc:
+                    bounded = "outside" in str(exc)
+                else:
+                    bounded = False
+                fake.position = 10.0
+                check("5M jog past the axis limit is refused", bounded)
+                check("5M extrusion is allowed at 200 °C",
+                      "extrusion command sent" in tcp.extrude(10).lower()
+                      and "G1 E10 F120" in fake.sent, str(fake.sent))
+                check("5M home sends G28 and release sends M18",
+                      "homing command sent" in tcp.home().lower()
+                      and "motor release command sent" in tcp.release().lower()
+                      and "G28" in fake.sent and "M18" in fake.sent, str(fake.sent))
+            finally:
+                plugin.socket.create_connection = original_connect
+
             printer.set(name="Creator 5 Pro", model="Creator 5 Pro")
             tab.send({"type": "status"})
 
@@ -231,7 +368,7 @@ def main():
             # restart, so the order is stored in the plugin's settings and
             # handed back with the next cfg.
             custom_order = ["files", "setup", "job", "camera", "material",
-                            "maintenance", "chart", "history", "sending"]
+                            "maintenance", "manual", "chart", "history", "sending"]
             tab.send({"type": "save_layout", "order": custom_order})
             saved_layout = tab.latest("layout")
             check("the tab can save its section order",
@@ -265,7 +402,7 @@ def main():
                                encoding="utf-8").read()
             check("the marketplace name is the descriptive one",
                   'name = "FlashForge Creator 5 Device Tab"' in plugin_text
-                  and 'version = "2.0.0"' in plugin_text
+                  and 'version = "2.1.0"' in plugin_text
                   and plugin.TAB_NAME == "FlashForge C5"
                   and plugin.SETTINGS_SLUG == "flashforge-c5")
 
@@ -531,11 +668,22 @@ def main():
             check("TCP failure degrades to unknown rather than a false state",
                   broken.get("homed") is None and "error" in broken, repr(broken))
 
-            check("Adventurer family exposes only read-only file catalog and preview",
+            check("Adventurer family exposes the control tier and read-only file routes",
                   plugin.normalize_detail({"model": "Adventurer 5M Pro"})["capabilities"] ==
                   {"monitor": True, "creator_controls": False,
                    "device_file_catalog": True, "device_file_preview": True,
-                   "adventurer_controls": False})
+                   "adventurer_controls": True, "adventurer_manual": False,
+                   "adventurer_clear": False, "adventurer_ifs": False,
+                   "adventurer_camera": False, "printer_agent": True})
+            check("the experimental flag adds the manual tier",
+                  plugin.normalize_detail({"model": "AD5X"},
+                                          experimental=True)["capabilities"]["adventurer_manual"] is True)
+            adv_temps = plugin.normalize_detail({"model": "AD5X", "rightTemp": 210,
+                                                 "rightTargetTemp": 215})
+            check("Adventurer rightTemp/rightTargetTemp map to the nozzle card",
+                  adv_temps["nozzles"] and adv_temps["nozzles"][0]["temp"] == 210
+                  and adv_temps["nozzles"][0]["target"] == 215,
+                  str(adv_temps.get("nozzles")))
             stale_preset = plugin.normalize_detail({}, preset="Creator 5 Pro")
             check("a stale Creator preset cannot authorize controls without device confirmation",
                   stale_preset["family"] == "creator" and stale_preset["model_source"] == "preset"
@@ -881,10 +1029,10 @@ def main():
             print("\nPrinter agent")
             agent = plugin.FlashForgeAgent()
             info = agent.get_agent_info()
-            check("the agent registers the existing Creator 5 id with 2.0.0",
+            check("the agent registers the existing Creator 5 id with 2.1.0",
                   info.id == "flashforge_c5"
                   and agent.get_name() == "FlashForge Creator 5"
-                  and info.name == "FlashForge Creator 5" and info.version == "2.0.0")
+                  and info.name == "FlashForge Creator 5" and info.version == "2.1.0")
             check("the agent reports as a printer-connection capability",
                   agent.get_type() == fake_orca.PluginType.PrinterConnection)
             params = fake_orca.PrinterConnectionParams(
@@ -892,18 +1040,20 @@ def main():
             check("connect_printer succeeds against a reachable, authorised printer",
                   agent.connect_printer(params) == 0)
             printer.set(name="AD5X", model="AD5X")
-            check("printer agent refuses Adventurer-family send connection",
-                  agent.connect_printer(params) == -1)
+            ad5x_params = fake_orca.PrinterConnectionParams(
+                dev_id=host, host=host, port=str(port), password=printer.check_code)
+            check("printer agent connects to a device-confirmed Adventurer",
+                  agent.connect_printer(ad5x_params) == 0)
             before_ad5x_control = len(printer.controls)
-            blocked_result = agent.send_message_to_printer(
+            allowed_result = agent.send_message_to_printer(
                 host, json.dumps({"print": {"command": "pause"}}), 0, False)
-            check("printer-agent control is blocked for Adventurer",
-                  blocked_result == -1 and len(printer.controls) == before_ad5x_control)
+            check("printer-agent control reaches a device-confirmed Adventurer",
+                  allowed_result == 0 and len(printer.controls) == before_ad5x_control + 1)
             before_ad5x_upload = len(printer.uploads)
-            blocked_print = agent.start_local_print(
+            allowed_print = agent.start_local_print(
                 fake_orca.PrintParams(filename=bundle, dev_id=host), lambda *a: None, lambda: False)
-            check("printer-agent upload is blocked for Adventurer",
-                  blocked_print == -1 and len(printer.uploads) == before_ad5x_upload)
+            check("printer-agent upload reaches a device-confirmed Adventurer",
+                  allowed_print == 0 and len(printer.uploads) == before_ad5x_upload + 1)
             printer.set(name="Creator 5 Pro", model="Creator 5 Pro")
             bad = fake_orca.PrinterConnectionParams(
                 dev_id="127.0.0.1", host="127.0.0.1", port=str(port),
@@ -1036,11 +1186,9 @@ def main():
 
             # The stock Creator 5 firmware has no motion command at all, so the
             # plugin must not pretend to offer one.
-            check("there is deliberately no axis, home or extrusion control",
-                  not any(hasattr(maint_client, n) for n in ("move", "jog", "home",
-                                                            "extrude")),
-                  [n for n in ("move", "jog", "home", "extrude")
-                   if hasattr(maint_client, n)])
+            check("the Creator 5 client exposes no generic jog or home shortcut",
+                  not any(hasattr(maint_client, n) for n in ("move", "jog", "home")),
+                  [n for n in ("move", "jog", "home") if hasattr(maint_client, n)])
             check("and the tab tells the user there is nothing to jog",
                   "nothing to jog" in plugin.PAGE,
                   [l.strip() for l in plugin.PAGE.splitlines() if "jog" in l][:2])
