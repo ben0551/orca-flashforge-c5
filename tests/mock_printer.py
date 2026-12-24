@@ -60,6 +60,7 @@ class MockPrinter:
         self.controls = []         # /control payloads
         self.thumbs = []           # filenames sent to /gcodeThumb
         self.auth_probe = []       # credentials seen on /detail
+        self.requests = []         # (route, JSON body) for read-request gating checks
         self.fail_next_upload = False
         # Set by a test to make /control accept but never change anything, which
         # is exactly what the real firmware does for a command it ignores.
@@ -122,6 +123,11 @@ def make_handler(printer):
         def do_POST(self):
             path = urlparse(self.path).path
             raw = self._read_body()
+            try:
+                request_body = json.loads(raw.decode("utf-8")) if raw else None
+            except (ValueError, UnicodeDecodeError):
+                request_body = None
+            printer.requests.append((path, request_body))
 
             if path == "/uploadGcode":
                 ctype = self.headers.get("Content-Type", "")

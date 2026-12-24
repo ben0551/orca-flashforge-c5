@@ -1,4 +1,4 @@
-"""FlashForge Creator 5 Device Tab — Creator 5 controls and Adventurer monitoring.
+"""FlashForge Creator 5 Device Tab — Creator 5 controls and Adventurer read-only catalogue.
 
 What it does
 ------------
@@ -20,6 +20,11 @@ Two capabilities, registered by one plugin:
   printer / Print buttons work against the Creator 5, so printing stays the
   ordinary OrcaSlicer flow and the tab is there to watch and drive the machine.
 
+Adventurer 5M / 5M Pro / AD5X are read-only: status, temperatures, job readings,
+the stored-file catalogue with previews, and an AD5X homing indicator. Their
+upload, print, control and camera paths stay blocked until a matching device
+validates them.
+
 Only the Python standard library is used, so nothing has to be downloaded at
 plugin load time.
 
@@ -32,15 +37,16 @@ Author: Ben Fischer.  License: MIT.
 #
 # [tool.orcaslicer.plugin]
 # name = "FlashForge Creator 5 Device Tab"
-# description = "Creator 5 LAN controls plus monitor-only Adventurer 5M/5M Pro/AD5X status."
+# description = "Creator 5 LAN controls plus Adventurer 5M/5M Pro/AD5X status and read-only file catalogue."
 # author = "Ben Fischer"
-# version = "1.7.1"
+# version = "2.0.0"
 # ///
 
 import base64
 import http.client
 import json
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -281,6 +287,102 @@ CONTROL_CONFIRM_TRIES = 4
 CONTROL_CONFIRM_DELAY = 0.7
 
 CHUNK_BYTES = 512 * 1024
+AD5X_TCP_PORT = 8899
+AD5X_STATUS_INTERVAL = 30.0
+AD5X_TCP_TIMEOUT = 0.35
+
+
+def parse_ad5x_m119(reply):
+    """Parse documented modern AD5X M119 endstop positions; unknown stays None."""
+    if not isinstance(reply, str):
+        return None
+    match = re.search(
+        r"Endstop:\s*X-max:\s*(-?\d{1,6})\s+Y-max:\s*(-?\d{1,6})\s+Z-min:\s*(-?\d{1,6})",
+        reply, re.IGNORECASE)
+    if not match:
+        return None
+    x, y, z = (int(value) for value in match.groups())
+    # Legacy replies encode pressed endstops as 0/1; AD5X positions use
+    # positive X/Y and Z-min at 0 when homed (firmware-specific evidence).
+    if x in (0, 1) and y in (0, 1) and z in (0, 1):
+        x_homed, y_homed, z_homed = x == 1, y == 1, z == 1
+    else:
+        x_homed, y_homed, z_homed = x > 0, y > 0, z >= 0
+    return {"x": bool(x_homed), "y": bool(y_homed), "z": bool(z_homed),
+            "homed": bool(x_homed and y_homed and z_homed)}
+
+
+def _tcp_read_until_ok(sock, deadline):
+    """Read one bounded response to a terminal line before its monotonic deadline."""
+    chunks = bytearray()
+    while len(chunks) < 8192:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("TCP 8899 response deadline exceeded")
+        sock.settimeout(remaining)
+        block = sock.recv(min(512, 8192 - len(chunks)))
+        if not block:
+            break
+        chunks.extend(block)
+        lines = bytes(chunks).replace(b"\r", b"").split(b"\n")
+        if any(line.strip().lower().endswith(b"ok") or
+               b"control failed" in line.lower() for line in lines):
+            return bytes(chunks).decode("utf-8", "replace")
+    raise PrinterError("TCP 8899 returned no complete response")
+
+
+def read_ad5x_homing(host, timeout=AD5X_TCP_TIMEOUT):
+    """Read AD5X homing status only, within one total monotonic deadline.
+
+    A rejected session handshake does not block read-only M119. If the handshake
+    times out, reconnect once and try M119 without a handshake.
+    """
+    reply = ""
+    deadline = time.monotonic() + max(0.0, timeout)
+    try:
+        sock = socket.create_connection((host, AD5X_TCP_PORT),
+                                        timeout=max(0.0, deadline - time.monotonic()))
+        with sock:
+            try:
+                sock.sendall(b"~M601 S1\r\n")
+                # Reserve half the caller's budget for the read-only fallback,
+                # while keeping the entire operation under the global deadline.
+                handshake_deadline = min(deadline,
+                                        time.monotonic() + max(0.0, timeout) * 0.5)
+                _tcp_read_until_ok(sock, handshake_deadline)
+            except (OSError, PrinterError, TimeoutError):
+                # A timed-out session may be unusable. A bounded fresh connection
+                # gets one direct, read-only M119 attempt; never retry indefinitely.
+                sock_close = getattr(sock, "close", None)
+                if sock_close:
+                    sock_close()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("TCP 8899 response deadline exceeded")
+                sock = socket.create_connection((host, AD5X_TCP_PORT), timeout=remaining)
+                with sock:
+                    sock.sendall(b"~M119\r\n")
+                    reply = _tcp_read_until_ok(sock, deadline)
+                    try:
+                        sock.sendall(b"~M602\r\n")
+                    except OSError:
+                        pass
+                sock = None
+            if sock is not None:
+                sock.sendall(b"~M119\r\n")
+                reply = _tcp_read_until_ok(sock, deadline)
+                try:
+                    sock.sendall(b"~M602\r\n")
+                except OSError:
+                    pass
+    except (OSError, PrinterError, TimeoutError) as exc:
+        return {"homed": None, "x": None, "y": None, "z": None,
+                "error": f"{type(exc).__name__}: {exc}"}
+    result = parse_ad5x_m119(reply)
+    if result is None:
+        return {"homed": None, "x": None, "y": None, "z": None,
+                "error": "Unrecognized TCP M119 response"}
+    return result
 
 # --------------------------------------------------------------------------- #
 # Settings (kept next to the plugin)
@@ -1138,6 +1240,10 @@ def normalize_detail(d, preset=""):
         "capabilities": {
             "monitor": model["family"] in ("creator", "adventurer5m", "ad5x"),
             "creator_controls": model["family"] == "creator" and model["source"] == "device",
+            # Adventurer operations are intentionally read-only until a matching
+            # device validates control, upload and print command contracts.
+            "device_file_catalog": model["family"] in ("creator", "adventurer5m", "ad5x"),
+            "device_file_preview": model["family"] in ("creator", "adventurer5m", "ad5x"),
             "adventurer_controls": False,
         },
         "active": active,
@@ -1297,6 +1403,11 @@ class Runtime:
         self.lock = threading.Lock()
         self.status = None
         self.error = None
+        self.homing = {"homed": None}
+        self._homing_started = False
+        self._homing_checked = 0.0
+        self._homing_host = self.entry.get("host") or ""
+        self._homing_generation = 0
         self.stage = None              # {"path","name","size","tools","print"}
         # Temperature chart: [{"t": epoch, "n": nozzle, "b": bed}], pruned to
         # TEMP_HISTORY_S. Sampled on the poll tick, not on a timer, so it only
@@ -1347,9 +1458,50 @@ class Runtime:
                 self.error = str(exc)
             return None, self.error
         normalized = normalize_detail(detail)
+        if normalized.get("family") == "ad5x":
+            self._refresh_homing_async(host)
+        else:
+            with self.lock:
+                self.homing = {"homed": None}
+                self._homing_checked = 0.0
         with self.lock:
             self.status, self.error = normalized, None
         return normalized, None
+
+    def _refresh_homing_async(self, host):
+        """Refresh TCP status off the UI thread at most once per interval."""
+        now = time.monotonic()
+        with self.lock:
+            if host != self._homing_host:
+                self._homing_host = host
+                self._homing_generation += 1
+                self.homing = {"homed": None}
+                self._homing_checked = 0.0
+                self._homing_started = False
+            if self._homing_started or now - self._homing_checked < AD5X_STATUS_INTERVAL:
+                return
+            self._homing_started = True
+            self._homing_checked = now
+            generation = self._homing_generation
+
+        def worker():
+            try:
+                result = read_ad5x_homing(host)
+            except Exception as exc:
+                result = {"homed": None, "x": None, "y": None, "z": None,
+                          "error": f"{type(exc).__name__}: {exc}"}
+            finally:
+                with self.lock:
+                    if generation == self._homing_generation:
+                        if "result" in locals():
+                            self.homing = result
+                        self._homing_started = False
+
+        threading.Thread(target=worker, name="ff-ad5x-status", daemon=True).start()
+
+    def homing_snapshot(self):
+        with self.lock:
+            return dict(self.homing)
 
     def sample_temps(self, normalized, now=None):
         """Append one chart sample if TEMP_SAMPLE_S has passed; None otherwise.
@@ -1470,7 +1622,16 @@ class Fleet:
                 if runtime is None:
                     runtime = Runtime(entry)
                 else:
+                    old_host = runtime.entry.get("host") or ""
                     runtime.entry = dict(entry)
+                    new_host = entry.get("host") or ""
+                    if new_host != old_host:
+                        with runtime.lock:
+                            runtime._homing_host = new_host
+                            runtime._homing_generation += 1
+                            runtime.homing = {"homed": None}
+                            runtime._homing_checked = 0.0
+                            runtime._homing_started = False
                 keep[entry["id"]] = runtime
             self.runtimes = keep
             return cfg
@@ -1656,7 +1817,8 @@ PAGE = r"""
     <span class="dot" id="dot"></span>
     <b id="pname">FlashForge</b>
     <span class="pill" id="pip">—</span>
-    <span class="pill" id="pfw">—</span>
+    <span class="pill hidden" id="homeState">Homing: unknown</span>
+  <span class="pill" id="pfw">—</span>
     <span class="spacer"></span>
     <button id="breset" class="mini" type="button"
             title="Restore the default section order">Reset order</button>
@@ -1774,6 +1936,10 @@ PAGE = r"""
 
   <div class="card" data-section="files">
     <h3>Files on the printer</h3>
+    <div id="filesnote" class="small dim" style="margin:0 0 8px"></div>
+    <label class="small" for="filesearch">Filter stored files</label>
+    <input id="filesearch" type="search" placeholder="Name contains…" style="width:100%;max-width:100%;min-width:0;box-sizing:border-box;margin:4px 0 8px">
+    <div id="filecount" class="small dim" style="margin-bottom:5px"></div>
     <div id="upwrap" class="hidden" style="margin-bottom:8px">
       <div class="bar"><i id="upbar"></i></div>
       <div class="small dim" id="uplabel" style="margin-top:4px"></div>
@@ -1803,8 +1969,8 @@ PAGE = r"""
     <div class="row" style="margin-top:9px">
       <button id="bsave" class="primary">Save &amp; test</button>
       <button id="borca">Load from OrcaSlicer</button>
-      <span class="small dim" id="cfginfo">Kept in settings.json beside the plugin, mode 0600.
-        Never sent anywhere except your printer.</span>
+      <span class="small dim" id="cfginfo">Kept in settings.json under OrcaSlicer's data directory.
+       Never sent anywhere except your printer.</span>
     </div>
   </div>
 </div>
@@ -1890,7 +2056,7 @@ PAGE = r"""
     }).map(function(k){ return CFG_LABEL[k] || k; }).join(", ");
   }
 
-  var state = { spools: [], status: null, cfg: null, files: [], camera: false };
+  var state = { spools: [], status: null, cfg: null, files: [], fileError: null, camera: false };
   var pollTimer = null, uploadTimer = null;
 
   // Section order. The markup order is the default; the user's order is kept in
@@ -2123,9 +2289,20 @@ PAGE = r"""
 
   // ---- rendering -------------------------------------------------------- //
 
-  function paint(s){
+  function paint(s, homing){
     if (!s) { return; }
     state.status = s;
+    var home = $("homeState");
+    if (s.family === "ad5x") {
+      home.className = "pill";
+      home.textContent = homing && homing.homed === true ? "Homed" :
+        (homing && homing.homed === false ? "Not homed" : "Homing: unknown");
+      home.title = homing && homing.error ? homing.error : "Read-only status from TCP 8899 (~M119).";
+    } else {
+      home.className = "pill hidden";
+      home.textContent = "Homing: unknown";
+      home.title = "";
+    }
     $("pname").textContent = (s.model || "Unknown model") + " · " + (s.name || "FlashForge");
     $("pip").textContent   = s.ip || "—";
     $("pfw").textContent   = s.firmware ? ("fw " + s.firmware) : "—";
@@ -2134,10 +2311,10 @@ PAGE = r"""
      "blevel", "bshaper", "btimer"].forEach(function(id) {
       var button = $(id);
       button.disabled = !creatorControls;
-      button.title = creatorControls ? "" : "Unavailable: this build is monitor-only for this model.";
+      button.title = creatorControls ? "" : "Unavailable: controls are not validated for this model.";
     });
     var st = s.status || "unknown";
-    if (!creatorControls) { st += " · monitor-only (controls/send unavailable)"; }
+    if (!creatorControls) { st += " · read-only (unvalidated controls/send unavailable)"; }
     var dot = $("dot");
     dot.className = "dot " + (s.active ? "busy" : "ok");
     $("stt").textContent = st;
@@ -2299,20 +2476,53 @@ PAGE = r"""
     $("spools").innerHTML = out;
   }
 
-  function paintFiles(files, detail){
+  function paintFiles(files, detail, error){
     state.files = files || [];
-    if (!state.files.length) {
-      $("files").innerHTML = '<span class="dim small">nothing stored on the printer</span>';
+    state.fileDetail = detail || [];
+    if (arguments.length >= 3) { state.fileError = error || null; }
+    error = state.fileError;
+    var st = state.status || {};
+    var caps = st.capabilities || {};
+    var canCatalog = caps.device_file_catalog !== false && st.family !== "unknown";
+    var canPreview = caps.device_file_preview !== false && st.family !== "unknown";
+    var needle = String($("filesearch").value || "").trim().toLowerCase();
+    var visible = state.files.filter(function(name){
+      return !needle || String(name).toLowerCase().indexOf(needle) >= 0;
+    });
+    $("filecount").textContent = state.files.length
+      ? "Showing " + visible.length + " of " + state.files.length + " stored files."
+      : "";
+    var st = state.status || {};
+    var adventurer = st.family === "adventurer5m" || st.family === "ad5x";
+    $("filesnote").textContent = adventurer
+      ? "Read-only catalogue for " + (st.model || "this Adventurer") + ": previews and printer-reported metadata are available. Print/reprint, upload, delete and controls are disabled until their device command contracts are validated."
+      : "";
+    $("filesnote").style.display = adventurer ? "block" : "none";
+    if (error) {
+      $("filecount").textContent = "";
+      $("files").innerHTML = '<span class="dim small">Could not load stored files: ' +
+        esc(error) + '</span>';
+      return;
+    }
+    if (!canCatalog) {
+      $("filecount").textContent = "";
+      $("files").innerHTML = '<span class="dim small">File catalogue unavailable for this model.</span>';
+      return;
+    }
+    if (!visible.length) {
+      $("files").innerHTML = state.files.length
+        ? '<span class="dim small">no stored files match this filter</span>'
+        : '<span class="dim small">nothing stored on the printer</span>';
       return;
     }
     var meta = {};
-    for (var i = 0; i < (detail || []).length; i++) {
-      var d = detail[i];
+    for (var i = 0; i < state.fileDetail.length; i++) {
+      var d = state.fileDetail[i];
       meta[d.gcodeFileName] = d;
     }
     var out = "";
-    for (var j = 0; j < state.files.length; j++) {
-      var name = state.files[j];
+    for (var j = 0; j < visible.length; j++) {
+      var name = visible[j];
       var d = meta[name] || {};
       var bits = [];
       if (d.printingTime) { bits.push(fmtDur(d.printingTime)); }
@@ -2323,7 +2533,8 @@ PAGE = r"""
              '<div class="fmeta">' + (bits.length ? esc(bits.join(" \u00b7 "))
                                                   : "stored on printer") +
              '</div></div><div class="fbtns">' +
-             '<button data-preview="' + esc(name) + '">Preview</button>' +
+             (canPreview ? '<button data-preview="' + esc(name) + '">Preview</button>' :
+                           '<button disabled title="Unavailable for this model">Preview</button>') +
              '<button data-reprint="' + esc(name) + '"' +
              ((state.status || {}).family === "creator" && (state.status || {}).model_source === "device" ? "" : " disabled title=\"Unavailable: model not device-confirmed for Creator 5 controls\"") +
              '>Reprint</button>' +
@@ -2432,7 +2643,9 @@ PAGE = r"""
   // the only way to see what it is before reprinting it.
   function onPreview(ev){
     var name = ev.currentTarget.getAttribute("data-preview");
-    if (!name) { return; }
+    var st = state.status || {};
+    var caps = st.capabilities || {};
+    if (!name || caps.device_file_preview === false || st.family === "unknown") { return; }
     var wrap = $("prevwrap");
     $("prevname").textContent = "Loading the preview…";
     $("previmg").removeAttribute("src");
@@ -2441,6 +2654,9 @@ PAGE = r"""
   }
 
   function wire(){
+    $("filesearch").addEventListener("input", function(){
+      paintFiles(state.files || [], state.fileDetail || []);
+    });
     $("breset").addEventListener("click", resetLayout);
     $("bsave").addEventListener("click", function(){
       post({ type: "save_cfg", host: $("host").value.trim(),
@@ -2519,7 +2735,7 @@ PAGE = r"""
     if (!m || !m.type) { return; }
     switch (m.type) {
       case "state":
-        paint(m.status);
+        paint(m.status, m.homing);
         showSetupBanner(!!m.needs_setup);
         if (Array.isArray(m.temps)) { paintChart(m.temps); }
         if (Array.isArray(m.printers)) {
@@ -2552,7 +2768,7 @@ PAGE = r"""
       case "temps": paintChart(m.temps); break;
       case "history": paintHistory(m); break;
       case "fleet": paintFleet(m.rows); break;
-      case "files": paintFiles(m.files, m.detail); break;
+      case "files": paintFiles(m.files, m.detail, m.error); break;
       case "preview":
         $("prevname").textContent = m.filename;
         $("previmg").src = m.image;
@@ -2657,7 +2873,7 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
                     model = detect_model(RUNTIME.client().detail(), preset_model_name())
                     if model["family"] != "creator" or model["source"] != "device":
                         self.post_message({"type": "log", "message":
-                            f"{model['display']} is monitor-only in this build; "
+                            f"{model['display']} is in read-only mode in this build; "
                             "Creator 5 controls are blocked for safety."})
                         return
                 handler(msg)
@@ -2753,6 +2969,7 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
             "type": "state",
             "status": status or {"name": "FlashForge", "status": "offline",
                                  "progress": 0, "nozzles": [], "spools": []},
+            "homing": RUNTIME.homing_snapshot(),
             "needs_setup": needs_setup,
             "printers": printer_list(),
             "activePrinter": (active_printer() or {}).get("id"),
@@ -2850,14 +3067,19 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
         self.post_message({"type": "history", **history})
 
     def _files(self, _msg):
+        status = RUNTIME.status or {}
+        capabilities = status.get("capabilities") or {}
+        if status.get("family") not in ("creator", "adventurer5m", "ad5x") or not capabilities.get("device_file_catalog"):
+            self.post_message({"type": "files", "error": "File catalogue unavailable for this model."})
+            return
         client = RUNTIME.client()
         if not client.configured():
             self.post_message({"type": "files", "files": []})
             return
         try:
             names, detail = client.gcode_list()
-        except PrinterError:
-            self.post_message({"type": "files", "files": []})
+        except PrinterError as exc:
+            self.post_message({"type": "files", "error": str(exc)})
             return
         # Announce a tool-colour label per stored multi-colour file so the tab
         # can show something friendlier than a hex code.
@@ -2867,6 +3089,11 @@ class FlashForgePage(orca.pages.PagesPluginCapabilityBase):
         self.post_message({"type": "files", "files": names, "detail": detail})
 
     def _preview(self, msg):
+        status = RUNTIME.status or {}
+        capabilities = status.get("capabilities") or {}
+        if status.get("family") not in ("creator", "adventurer5m", "ad5x") or not capabilities.get("device_file_preview"):
+            self.post_message({"type": "error", "message": "File previews unavailable for this model."})
+            return
         filename = str(msg.get("filename") or "").strip()
         if not filename:
             return
@@ -3134,8 +3361,8 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
 
     def get_agent_info(self):
         return orca.printer_agent.AgentInfo(
-            AGENT_ID, "FlashForge Creator 5", "1.0.0",
-            "Creator 5 LAN controls and monitor-only Adventurer 5M/5M Pro/AD5X.")
+            AGENT_ID, "FlashForge Creator 5", "2.0.0",
+            "Creator 5 LAN controls plus Adventurer status and read-only file catalogue.")
 
     # -- host callbacks ----------------------------------------------------- #
 
@@ -3219,7 +3446,7 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
                 model = detect_model(live_detail, preset_model_name())
                 if model["family"] != "creator" or model["source"] != "device":
                     self._emit("local_connect", 1, getattr(params, "dev_id", host),
-                               f"{model['display']} is monitor-only in this build; "
+                               f"{model['display']} is read-only in this build; "
                                "printer-agent sending is disabled.")
                     return -1
             except PrinterError as exc:
@@ -3293,7 +3520,7 @@ class FlashForgeAgent(orca.printer_agent.PrinterAgentBase):
         client = client or self._client()
         model = detect_model(client.detail(timeout=6), preset_model_name())
         if model["family"] != "creator" or model["source"] != "device":
-            raise PrinterError(f"{model['display']} is monitor-only in this build; "
+            raise PrinterError(f"{model['display']} is read-only in this build; "
                                "Creator 5 agent actions are blocked.")
         return client
 
@@ -3492,6 +3719,8 @@ class FlashForgeC5Plugin(orca.base):
         try:
             orca.request_permissions(
                 network_http=declared,
+                network_socket=([repr((cfg["host"], AD5X_TCP_PORT))]
+                                if cfg.get("host") else []),
                 # The settings home sits beside orca_plugins, so an update does
                 # not take the printer's saved settings with it.
                 fs_readwrite=[PLUGIN_DIR, STAGING_DIR]

@@ -369,9 +369,22 @@ must("a live job paints progress, layer and timings", () => {
   deliver({ type: "state", status: Object.assign({}, STATES.live,
             { family: "adventurer5m", model: "Adventurer 5M Pro" }) });
   assert(byId["bpause"].disabled === true, "Creator control not disabled for Adventurer");
-  assert(byId["stt"].textContent.indexOf("monitor-only") >= 0,
-         "monitor-only reason not visible: " + byId["stt"].textContent);
+  assert(byId["stt"].textContent.indexOf("read-only") >= 0,
+         "read-only reason not visible: " + byId["stt"].textContent);
   deliver({ type: "state", status: STATES.live });
+});
+must("AD5X homing chip shows only read-only reported state", () => {
+  const ad5x = Object.assign({}, STATES.live, { family: "ad5x", model: "AD5X" });
+  deliver({ type: "state", status: ad5x, homing: { homed: true } });
+  assert(byId["homeState"].className === "pill" && byId["homeState"].textContent === "Homed",
+         "homed state not rendered: " + byId["homeState"].textContent);
+  assert(byId["bpause"].disabled === true, "AD5X control unexpectedly enabled");
+  deliver({ type: "state", status: ad5x, homing: { homed: false } });
+  assert(byId["homeState"].textContent === "Not homed", "not-homed state missing");
+  deliver({ type: "state", status: ad5x, homing: { homed: null, error: "timeout" } });
+  assert(byId["homeState"].textContent === "Homing: unknown", "error was presented as a state");
+  deliver({ type: "state", status: STATES.live });
+  assert(byId["homeState"].className.indexOf("hidden") >= 0, "non-AD5X chip remained visible");
 });
 must("temperatures and the material station render", () => {
   assert(byId["nozzles"].innerHTML.indexOf("Tool 4") >= 0, "nozzles missing");
@@ -471,6 +484,52 @@ must("stored files render with Preview and Reprint buttons", () => {
          "preview posted nothing: " + JSON.stringify(sent));
   assert(byId["prevwrap"].className !== "hidden", "the preview panel stayed hidden");
 });
+must("unknown models cannot request or use file previews", () => {
+  deliver({ type: "state", last_slice: null,
+            status: Object.assign({}, STATES.idle, {
+              family: "unknown", model: "Mystery printer", model_source: "device",
+              capabilities: { device_file_catalog: false, device_file_preview: false } }) });
+  byId["files"]._clicks = [];
+  deliver({ type: "files", files: ["mystery.gcode"], detail: [] });
+  assert(!byId["files"].innerHTML.includes("data-preview"),
+         "unknown model has a preview control");
+  assert(byId["files"].innerHTML.includes("unavailable"), byId["files"].innerHTML);
+});
+must("a file-list failure is shown as an error, not an empty catalogue", () => {
+  deliver({ type: "files", error: "Timed out talking to printer" });
+  assert(byId["files"].innerHTML.includes("Timed out talking to printer"),
+         byId["files"].innerHTML);
+  assert(!byId["files"].innerHTML.includes("nothing stored"), byId["files"].innerHTML);
+  byId["filesearch"].value = "x";
+  byId["filesearch"].dispatch("input");
+  assert(byId["files"].innerHTML.includes("Timed out talking to printer"),
+         "filtering hid the load error: " + byId["files"].innerHTML);
+  byId["filesearch"].value = "";
+  byId["filesearch"].dispatch("input");
+});
+must("Adventurer file browsing is read-only but previews remain available", () => {
+  deliver({ type: "state", last_slice: null,
+            status: Object.assign({}, STATES.idle, {
+              family: "adventurer5m", model: "Adventurer 5M Pro",
+              model_source: "device", active: false }) });
+  byId["files"]._clicks = [];
+  deliver({ type: "files", files: ["adventure.gcode", "case.gcode"], detail: [] });
+  assert(byId["filesnote"].textContent.includes("Read-only catalogue for Adventurer 5M Pro"),
+         byId["filesnote"].textContent);
+  assert(byId["filecount"].textContent === "Showing 2 of 2 stored files.",
+         byId["filecount"].textContent);
+  assert(byId["files"].innerHTML.includes("data-preview=\"adventure.gcode\""),
+         "preview control missing");
+  assert(/data-reprint=\"adventure\.gcode\"[^>]*disabled/.test(byId["files"].innerHTML),
+         "reprint was not visibly disabled");
+  byId["filesearch"].value = "case";
+  byId["filesearch"].dispatch("input");
+  assert(byId["filecount"].textContent === "Showing 1 of 2 stored files."
+         && byId["files"].innerHTML.includes("case.gcode")
+         && !byId["files"].innerHTML.includes("adventure.gcode"),
+         "local file filter did not select matching row: " + byId["files"].innerHTML);
+});
+
 must("a returned preview is shown against its filename", () => {
   deliver({ type: "preview", filename: "widget.gcode.3mf",
             image: "data:image/png;base64,AAAA" });

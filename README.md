@@ -1,12 +1,14 @@
 # FlashForge Creator 5 Device Tab — an OrcaSlicer plugin
 
 Creator 5 / 5 Pro retains the existing **FlashForge Creator 5 Device Tab**
-identity. v1.7.1 fixes the job layer display: the layer is hidden until the
-printer proves the job has started, and hidden when it exceeds the file total,
-so a previous job's last layer is not shown as current progress. v1.7.0 added
-status monitoring for Adventurer 5M, 5M Pro, and AD5X devices; their sending
-and control paths remain deliberately blocked. Adventurer support is
-monitor-only and has **not been hardware-tested**.
+identity, tab, settings and printer-agent ID, so an update keeps the printer
+configuration, presets and saved section order. v2.0.0 adds read-only
+Adventurer 5M / 5M Pro / AD5X support: device status, temperatures, job
+readings, local history, the stored-file catalogue with filtering and previews,
+and, on AD5X, a read-only homing indicator. Adventurer upload, print, control
+and camera actions remain blocked until a matching device validates their
+command contracts; this support has **not been hardware-tested**. The v1.7.1
+job-layer fix is included.
 
 Send prints to a FlashForge Creator 5 / 5 Pro from inside OrcaSlicer and watch the
 job there, instead of handing the file to FlashForge's own app or a web page.
@@ -55,7 +57,7 @@ pin itself to dark.
 
 | Capability | Type | What it does |
 |---|---|---|
-| **FlashForge C5** tab | `pages` | Live status, temperatures, a **30-minute temperature chart**, the 4-slot material station, a **live camera view**, job progress, pause/resume/cancel, light and clear-platform, **maintenance** (bed levelling, input shaper, auto-shutdown timer), a **print history** with totals that survives restarts, and the files stored on the printer with a plate **preview** and one-click **reprint**. Creator 5 controls are only enabled after the device itself confirms the Creator family. Adventurer 5M / 5M Pro / AD5X are status-only; those models have not been hardware-tested. When a print finishes, is cancelled or the printer reports an error, OrcaSlicer raises a notification in the 3D view. |
+| **FlashForge C5** tab | `pages` | Live status, temperatures, a **30-minute temperature chart**, the 4-slot material station, a **live camera view**, job progress, pause/resume/cancel, light and clear-platform, **maintenance** (bed levelling, input shaper, auto-shutdown timer), a **print history** with totals that survives restarts, and the files stored on the printer with a local filter, a plate **preview** and one-click **reprint**. Creator 5 controls are only enabled after the device itself confirms the Creator family. Adventurer 5M / 5M Pro / AD5X are read-only: status, temperatures, job readings, the stored-file catalogue with local filtering and previews, and an AD5X homing indicator. Their upload, print, control and camera actions are disabled; this support has not been hardware-tested. When a print finishes, is cancelled or the printer reports an error, OrcaSlicer raises a notification in the 3D view. |
 | **FlashForge Creator 5** | `printer-connection` | Makes OrcaSlicer's own **Send to printer** / **Print** buttons work against a device-confirmed Creator 5. Adventurer families are rejected before send actions. |
 
 ## Install
@@ -74,13 +76,15 @@ pin itself to dark.
 
 2. OrcaSlicer prompts for the filesystem and network access the plugin declares.
    Accept both — without the network permission the plugin cannot reach the
-   printer.
+   printer. The plugin also declares a socket permission for the AD5X read-only
+   homing query on TCP 8899; accept it if prompted.
 
 3. Open the **FlashForge C5** tab. If OrcaSlicer already knows this printer, the
    connection panel arrives filled in and says so. Otherwise fill in the address,
    serial number and LAN check code and press **Save & test**. Settings are
-   written to `settings.json` next to the plugin, mode 0600, and go nowhere
-   except your printer.
+   written to `settings.json` under
+   `<OrcaSlicer data>/orca_plugin_data/flashforge-c5/`, mode 0600, and go
+   nowhere except your printer.
 
 4. Slice a model, then use OrcaSlicer's own **Send to printer** / **Print** button
    on the preview screen. This plugin supplies the printer agent behind that
@@ -92,10 +96,12 @@ pin itself to dark.
 The tab watches and drives the printer. Sending is OrcaSlicer's own button.
 
 - **Files on the printer** lists what is stored on the device with the printing
-  time and filament weight the firmware reports. **Preview** fetches the plate
-  thumbnail the printer keeps beside a file, so you can see what it is before
-  choosing it. **Reprint** restarts a stored file with the slot mapping rebuilt
-  from the printer's own metadata.
+  time and filament weight the firmware reports. The **Filter stored files** box
+  narrows the list locally; it does not send a query to the printer. **Preview**
+  fetches the plate thumbnail the printer keeps beside a file, so you can see
+  what it is before choosing it. **Reprint** restarts a stored file with the slot
+  mapping rebuilt from the printer's own metadata. On Adventurer models the
+  catalogue and preview are read-only and **Reprint** is disabled.
 - **Job control** pauses, resumes, cancels, toggles the light and clears the
   platform. `/control` acknowledges every command whether or not it does
   anything, so each one is confirmed by re-reading the printer's state, and the
@@ -127,6 +133,39 @@ Two things the plugin does that the raw API does not:
 - **The plate preview.** The firmware keeps a thumbnail beside every stored job
   and serves it from `/gcodeThumb`; the tab fetches it on demand and shows it
   inline.
+
+### Job layer display
+
+The layer number is the printer's own `printLayer` / `targetPrintLayer`. It is
+hidden until the job's clock or progress proves the job has started, and hidden
+when it exceeds the file total, because firmware can repeat the previous job's
+last layer before a new job begins or report an impossible position. A layer
+equal to the total and a started paused job still display. Some firmware counts
+layers per object in multi-object jobs; that count is the printer's and is not
+corrected here.
+
+## Adventurer 5M / 5M Pro / AD5X
+
+These models are supported read-only:
+
+- status, temperatures, job readings and local history;
+- the stored-file catalogue and previews, using the printer's own
+  `/gcodeList` and `/gcodeThumb` routes with the configured credentials. The
+  filter is local and does not query the printer;
+- on AD5X, a homing indicator read over TCP 8899 with `~M601 S1`, `~M119` and a
+  best-effort `~M602`. It is shown only for a device-confirmed AD5X, is
+  rate-limited, runs off the UI thread, and shows "unknown" on any timeout or
+  unrecognized reply. No motion command is sent.
+
+Upload, start/reprint, pause/resume/cancel, heat, motion, calibration,
+light/IFS writes and camera are disabled for these models. The plugin has no
+validated hardware contract for those operations; the cited evidence covers
+read-only AD5X status on firmware 3.1.8. Sending and controls stay blocked until
+a matching device is tested.
+
+The model must be confirmed by the device report, not by an OrcaSlicer preset.
+An unknown or ambiguous device gets status only where the common endpoint
+answers; file requests are not sent.
 
 ## Maintenance
 
@@ -192,7 +231,7 @@ produced it, and records predating multi-printer support count for whichever pri
 **A stored file cannot be downloaded.** The Creator 5's whole HTTP API is
 `/product`, `/control`, `/detail`, `/uploadGcode`, `/gcodeList`, `/printGcode`
 and `/gcodeThumb`. There is no route that reads a file back, no FTP, and no TCP
-command channel on this model, so a job sitting on the printer cannot be pulled
+command channel on the Creator 5, so a job sitting on the printer cannot be pulled
 off it to view or edit. The `/gcodeThumb` image above is the only view of a
 stored file the device will give up. To edit a model, go back to the source you
 sliced it from.
@@ -303,12 +342,16 @@ Two suites, neither needing OrcaSlicer or a printer:
   drives the tab's message protocol exactly as the page's JavaScript does. It
   asserts on what the *printer* received — header casing, the `gcodeFile` part,
   the `fileSize` header, the extracted G-code bytes, the five-field mapping
-  elements — not on what the plugin thinks it sent.
+  elements — not on what the plugin thinks it sent. An Adventurer fixture
+  (`tests/adventurer_printer.py`) supplies the nested `/detail` shape, the
+  `fileList` alias and preview responses for read-only Adventurer checks; AD5X
+  homing is exercised with a local TCP fixture, including fragmented replies and
+  failure paths. The suite currently runs **195 Python checks**.
 - `tests/test_page_js.py` extracts the tab's JavaScript and runs it under Node in
   a DOM stub — the first against the plugin's real normalised `/detail` payload,
   the second against real conversion reports — checking the rendering, the button
-  wiring, the file-row actions, and that a failure never replaces the report it
-  belongs to.
+  wiring, the file-row actions, the Adventurer read-only notice and the AD5X
+  homing chip, and that a failure never replaces the report it belongs to.
 
 ## What is and is not verified
 
@@ -328,6 +371,17 @@ Verified by the test suites above:
   `slotId`) from the printer's own `gcodeListDetail`.
 - `/detail` normalisation, including zeroing the job block when the printer is
   idle — the firmware pads those fields with uninitialised memory between states.
+- Read-only Adventurer support: nested device detail, the `fileList` alias,
+  preview decoding and per-request credentials, with wrong credentials rejected.
+  Unknown models block file and preview requests before HTTP, and a failed list
+  is shown as an error rather than an empty catalogue.
+- AD5X homing: M119 position and legacy 0/1 parsing, bounded oversized input, the
+  exact TCP bytes, fragmented replies, a rejected handshake still permitting
+  read-only M119, one direct retry after a handshake timeout, one total monotonic
+  deadline, host-change invalidation, worker-exception release, and failure
+  degrading to unknown rather than a false state.
+- Job layer gating: a pre-start stale layer is hidden, a layer above the file
+  total is hidden, and the final layer and a started paused job still display.
 - Both `/control` payload shapes, with confirmation by re-reading `/detail`,
   because `/control` answers `Success` to any command including ones it ignores.
 - The tab's rendering and message protocol, the file-row actions, and the printer
@@ -371,8 +425,21 @@ Not verified here, because it needs the real application and the real printer:
   preset in turn, and falls back to the manual panel when none of them carry the
   values — but which of those paths answers on your machine has not been observed
   from here. The tab says which one it used.
+- **Real Adventurer 5M / 5M Pro / AD5X hardware.** The fixtures model the
+  documented read-only wire shapes; no matching printer was contacted from here.
+- **AD5X homing beyond the cited firmware.** The TCP query is based on the
+  AD5X firmware 3.1.8 evidence only. Other firmware may return a different M119
+  string or endstop semantics; the tab reports unknown rather than guessing.
 
 ## Known limitations
+
+- Adventurer support is read-only. Upload, start/reprint, pause/resume/cancel,
+  heat, motion, calibration, light/IFS writes and camera are disabled until a
+  matching device validates their command contracts.
+- AD5X homing is an indicator, not a control path. It reports unknown when the
+  reply is unrecognized or the query times out.
+- The layer number is the printer's own `printLayer`; multi-object counting and
+  other firmware quirks are not corrected here.
 
 - The printer does not report the current job's tools for files already in
   storage, so **reprint** rebuilds the mapping from the file's own
