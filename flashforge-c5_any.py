@@ -34,7 +34,7 @@ Author: Ben Fischer.  License: MIT.
 # name = "FlashForge Creator 5 Device Tab"
 # description = "Creator 5 LAN controls plus monitor-only Adventurer 5M/5M Pro/AD5X status."
 # author = "Ben Fischer"
-# version = "1.7.0"
+# version = "1.7.1"
 # ///
 
 import base64
@@ -1062,8 +1062,15 @@ def normalize_detail(d, preset=""):
         progress = elapsed = remaining = 0.0
     progress = max(0.0, min(progress, 100.0))
 
+    # A firmware can report the previous job's last layer before the new job
+    # has a clock or progress of its own, and some report a layer beyond the
+    # file total. Show a layer only when the job has demonstrably begun and
+    # the number is a possible position in it; otherwise hide it rather than
+    # show a count that contradicts what the user is watching.
+    job_started = active and (elapsed > 0 or progress > 0)
+
     def job_metric(value, high=None):
-        if not active:
+        if not job_started:
             return 0.0
         v = _num(value, 0.0)
         if v != v or v < 0:
@@ -1071,6 +1078,15 @@ def normalize_detail(d, preset=""):
         if high is not None and v > high:
             return 0.0
         return v
+
+    def job_layer(value, total):
+        """Current layer, or 0 when the printer has not started the job or
+        the number is beyond the file total (usually a stale previous-job
+        layer)."""
+        layer = int(job_metric(value, high=100000))
+        if total > 0 and layer > total:
+            return 0
+        return layer
 
     # The Creator 5 firmware exposes the tool head in use as the nozzle whose
     # target temperature is set (any value > 0); the rest of the array holds
@@ -1111,6 +1127,9 @@ def normalize_detail(d, preset=""):
             "grams": _num(slot.get("filamentWeight"), 0.0),
         })
 
+    layer_total = int(job_metric(_pick(d, "targetPrintLayer"),
+                                 high=100000))
+
     return {
         "status": status,
         "model": model["display"],
@@ -1129,8 +1148,8 @@ def normalize_detail(d, preset=""):
                     in ("open", "on", "1", "true"),
         "file": str(_pick(d, "printFileName", "fileName", default="") or ""),
         "progress": round(progress, 1),
-        "layer": int(job_metric(_pick(d, "printLayer"), high=100000)),
-        "layer_total": int(job_metric(_pick(d, "targetPrintLayer"), high=100000)),
+        "layer": job_layer(_pick(d, "printLayer"), layer_total),
+        "layer_total": layer_total,
         "elapsed_s": elapsed,
         "remaining_s": remaining,
         "speed_pct": job_metric(_pick(d, "printSpeedAdjust"), high=400),

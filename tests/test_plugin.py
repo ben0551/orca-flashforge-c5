@@ -263,7 +263,7 @@ def main():
                                encoding="utf-8").read()
             check("the marketplace name is the descriptive one",
                   'name = "FlashForge Creator 5 Device Tab"' in plugin_text
-                  and 'version = "1.7.0"' in plugin_text)
+                  and 'version = "1.7.1"' in plugin_text)
 
             # Raw device identity wins over preset fallback; unknown stays unknown.
             model_cases = [
@@ -312,6 +312,37 @@ def main():
                   and live["elapsed_s"] == 600 and live["remaining_s"] == 900,
                   str(live))
             check("an active job is flagged active", live["active"] is True)
+
+            # Before a job starts, some firmware repeats the previous job's
+            # last layer. The tab must not present that as progress.
+            printer.set(status="printing", printProgress=0.0, printDuration=0,
+                        printLayer=180, targetPrintLayer=200)
+            tab.send({"type": "status"})
+            starting = tab.latest("state")["status"]
+            check("a pre-start layer is hidden until the job has started",
+                  starting["layer"] == 0 and starting["layer_total"] == 0,
+                  str(starting))
+            # A layer beyond the file total is not a position in this job.
+            printer.set(status="printing", printProgress=1.0, printDuration=600,
+                        printLayer=250, targetPrintLayer=200)
+            tab.send({"type": "status"})
+            impossible = tab.latest("state")["status"]
+            check("a layer beyond the file total is hidden, not shown",
+                  impossible["layer"] == 0, str(impossible))
+            # The boundary is inclusive: the final layer is a real position.
+            printer.set(status="printing", printProgress=1.0, printDuration=600,
+                        printLayer=200, targetPrintLayer=200)
+            tab.send({"type": "status"})
+            final = tab.latest("state")["status"]
+            check("a layer equal to the file total is shown",
+                  final["layer"] == 200, str(final))
+            # A paused job that has started keeps its layer.
+            printer.set(status="paused", printProgress=0.42, printDuration=600,
+                        printLayer=88, targetPrintLayer=200)
+            tab.send({"type": "status"})
+            paused = tab.latest("state")["status"]
+            check("a started paused job keeps its layer",
+                  paused["layer"] == 88, str(paused))
             printer.set(status="ready")
 
             # ---------------------------------------------------------------

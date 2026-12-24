@@ -1,9 +1,12 @@
 # FlashForge Creator 5 Device Tab — an OrcaSlicer plugin
 
 Creator 5 / 5 Pro retains the existing **FlashForge Creator 5 Device Tab**
-identity in v1.7.0. This release adds status monitoring for Adventurer 5M,
-5M Pro, and AD5X devices; their sending and control paths remain deliberately
-blocked. Adventurer support is monitor-only and has **not been hardware-tested**.
+identity. v1.7.1 fixes the job layer display: the layer is hidden until the
+printer proves the job has started, and hidden when it exceeds the file total,
+so a previous job's last layer is not shown as current progress. v1.7.0 added
+status monitoring for Adventurer 5M, 5M Pro, and AD5X devices; their sending
+and control paths remain deliberately blocked. Adventurer support is
+monitor-only and has **not been hardware-tested**.
 
 Send prints to a FlashForge Creator 5 / 5 Pro from inside OrcaSlicer and watch the
 job there, instead of handing the file to FlashForge's own app or a web page.
